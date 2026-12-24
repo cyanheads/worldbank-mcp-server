@@ -5,6 +5,7 @@
 /framework-skills/
 /logs/
 /.cache/
+/.tsbuildinfo*
 /Dockerfile
 /bun.lock
 /bunfig.toml
