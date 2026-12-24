@@ -476,7 +476,7 @@ Enrichment carries `appliedFilters` (including normalized `sector` and `theme` n
 - `invalid_date` (`ValidationError`) — `approved_from` or `approved_to` is shaped `YYYY-MM-DD` but names no real day. Thrown before any request. Upstream answers an out-of-range month with HTTP 500 and silently accepts an out-of-range day, so neither may reach it.
 - `reversed_date_range` (`ValidationError`) — `approved_from` is after `approved_to`. Thrown before any request; upstream would answer with a plain zero-hit.
 - `page_out_of_range` (`ValidationError`) — the requested page starts past the 100,000-result offset the API serves, at the served page size. Thrown before any request.
-- `invalid_query` (`ValidationError`, not retryable) — an HTTP 400 on a request carrying `qterm`, or a `query` containing `#`, rejected before any request. Every other filter is validated before the request, so a 400 with `qterm` present is the query failing to parse. The message says so and quotes the query; the contract recovery names the syntax to remove.
+- `invalid_query` (`ValidationError`, not retryable) — an HTTP 400 on a request carrying `qterm`, a punctuation-only `query` that collapses to empty after stripping operator punctuation (`?`, `:`, `^`, `~`), or a `query` containing `#`, the latter two rejected before any request. Every other filter is validated before the request, so a 400 with `qterm` present is the query failing to parse. The message says so and quotes the query; punctuation-only rejections carry a punctuation-specific recovery hint, and other rejections use the contract recovery naming the syntax to remove.
 - `upstream_unavailable` (`ServiceUnavailable`) — every other non-success status, or an HTML error page. Retried inside the call deadline where the framework's own classification of the status is transient — 429, 408, and 5xx other than 501 — with an upstream `Retry-After` forwarded so the retry honors it, and marked not retryable where it is not (403, 404, 501, a 400 with no query). The recovery is the contract's: retry once. A country index that fails to load while resolving an ISO3 code is `upstream_unavailable` too, before any Projects request: the message names the Indicators API country listing, `status` is forwarded when there was one, and the recovery adds that ISO2 codes need no lookup. A cancellation of the call during that load propagates as the caller's own. A country index still loading at the deadline is `upstream_timeout` instead.
 - `upstream_timeout` (`Timeout`, retryable) — the call's 50 s deadline ran out while the Projects API, or the Indicators API country listing that resolves an ISO3 code, was still answering. One deadline spans the ISO3 lookup, the search, and the zero-hit country probe; a probe the deadline cuts off leaves the empty result with the generic notice. Recovery for the Projects API: retry the call shortly, or narrow the request so the API has less to return (no cache claim is made). A lookup expiry's message names the country listing and its hint adds that ISO2 codes need no lookup.
 
@@ -586,7 +586,7 @@ Every client loads `tools/list` into context before its first call, so the defin
 | 0.6.1 (9 tools) | 82,708 B | 48,683 B | 34,025 B |
 | Before wording pass (9 tools) | 88,956 B | 53,611 B | 35,345 B |
 | After wording pass (9 tools) | 65,431 B | 30,206 B | 35,225 B |
-| Current (10 tools, with `worldbank_get_project_documents`, multi-indicator, metadata, ratings) | 73,342 B | 32,015 B | 41,327 B |
+| Current (10 tools, with `worldbank_get_project_documents`, multi-indicator, metadata, ratings) | 73,671 B | 32,342 B | 41,329 B |
 
 **Per tool** (current 10-tool prose bytes: description / input / output / error `when` = total)
 
@@ -594,7 +594,7 @@ Every client loads `tools/list` into context before its first call, so the defin
 |:--|--:|
 | `worldbank_search_projects` | 629 / 3,303 / 4,307 / 665 = 8,904 |
 | `worldbank_get_poverty` | 413 / 2,613 / 3,308 / 630 = 6,964 |
-| `worldbank_get_data` | 478 / 1,620 / 2,618 / 1,012 = 5,728 |
+| `worldbank_get_data` | 478 / 1,947 / 2,618 / 1,012 = 6,055 |
 | `worldbank_list_countries` | 302 / 1,470 / 1,170 / 246 = 3,188 |
 | `worldbank_search_indicators` | 772 / 480 / 848 / 172 = 2,272 |
 | `worldbank_get_project_documents` | 272 / 521 / 749 / 262 = 1,804 |
@@ -602,9 +602,9 @@ Every client loads `tools/list` into context before its first call, so the defin
 | `worldbank_list_sources` | 246 / 123 / 542 / 80 = 991 |
 | `worldbank_get_country` | 161 / 93 / 343 / 172 = 769 |
 | `worldbank_list_topics` | 189 / 0 / 58 / 80 = 327 |
-| Total | 32,015 |
+| Total | 32,342 |
 
-**Prose against structure.** Prose is 32,015 B of the 73,342 B tools array (43.7%); the other 41,327 B is structure (keys, types, `required`, enums, `examples`, annotations) and the framework's error envelope text.
+**Prose against structure.** Prose is 32,342 B of the 73,671 B tools array (43.9%); the other 41,329 B is structure (keys, types, `required`, enums, `examples`, annotations) and the framework's error envelope text.
 
 ---
 
