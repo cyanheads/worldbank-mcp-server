@@ -1,0 +1,345 @@
+{
+  "rows": 8,
+  "os": "0",
+  "page": "1",
+  "total": "8",
+  "projects": {
+    "P161885": {
+      "id": "P161885",
+      "proj_id": "P161885",
+      "project_name": "Nigeria Electrification Project",
+      "status": "Closed",
+      "boardapprovaldate": "2018-06-27T00:00:00Z",
+      "loan_effective_date": "2019-06-10",
+      "closingdate": "2024-12-31",
+      "isr_ratings": [
+        {
+          "name": "Financial Management",
+          "code": "18",
+          "isr_date": "2024-12-30",
+          "value": "Moderately Satisfactory"
+        },
+        {
+          "name": "Monitoring and Evaluation",
+          "code": "125",
+          "isr_date": "2024-12-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Overall Implementation Progress (IP)",
+          "code": "10",
+          "isr_date": "2024-12-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Procurement",
+          "code": "27",
+          "isr_date": "2024-12-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Progress towards achievement of PDO",
+          "code": "5",
+          "isr_date": "2024-12-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Project Management",
+          "code": "20",
+          "isr_date": "2024-12-30",
+          "value": "Satisfactory"
+        }
+      ],
+      "ieg_ratings": [
+        {
+          "evaldate": "2025-11-21",
+          "borrowcompliance": null,
+          "icrquality": "Substantial",
+          "mequality": "Substantial",
+          "outcome": "Moderately Satisfactory",
+          "overallbankperf": "Satisfactory",
+          "overallborrowperf": null,
+          "evaluation_riskdo": null,
+          "bankqualityofsupervision": "Satisfactory",
+          "borrowimplementation": null,
+          "evaltype": "ES"
+        }
+      ]
+    },
+    "P180231": {
+      "id": "P180231",
+      "proj_id": "P180231",
+      "status": "Closed",
+      "boardapprovaldate": "2022-12-21T00:00:00Z",
+      "loan_effective_date": "2023-02-20",
+      "closingdate": "2025-06-30",
+      "isr_ratings": [
+        {
+          "name": "Financial Management",
+          "code": "18",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Financial Management",
+          "code": "18",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Monitoring and Evaluation",
+          "code": "125",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Monitoring and Evaluation",
+          "code": "125",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Overall Implementation Progress (IP)",
+          "code": "10",
+          "isr_date": "2025-06-30",
+          "value": "Moderately Satisfactory"
+        },
+        {
+          "name": "Overall Implementation Progress (IP)",
+          "code": "10",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Procurement",
+          "code": "27",
+          "isr_date": "2025-06-30",
+          "value": "Moderately Satisfactory"
+        },
+        {
+          "name": "Procurement",
+          "code": "27",
+          "isr_date": "2025-06-30",
+          "value": "Moderately Satisfactory"
+        },
+        {
+          "name": "Progress towards achievement of PDO",
+          "code": "5",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Progress towards achievement of PDO",
+          "code": "5",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Project Management",
+          "code": "20",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Project Management",
+          "code": "20",
+          "isr_date": "2025-06-30",
+          "value": "Satisfactory"
+        }
+      ],
+      "ieg_ratings": [
+        {
+          "evaldate": "2026-09-08",
+          "borrowcompliance": null,
+          "icrquality": "Modest",
+          "mequality": "Substantial",
+          "outcome": "Satisfactory",
+          "overallbankperf": "Moderately Satisfactory",
+          "overallborrowperf": null,
+          "evaluation_riskdo": null,
+          "bankqualityofsupervision": "Satisfactory",
+          "borrowimplementation": null,
+          "evaltype": "ES"
+        }
+      ]
+    },
+    "P117081": {
+      "id": "P117081",
+      "proj_id": "P117081",
+      "status": "Closed",
+      "loan_effective_date": "2011-10-21",
+      "isr_ratings": [
+        {
+          "name": "Counterpart Funding",
+          "code": "25",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Financial Management",
+          "code": "18",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Monitoring and Evaluation",
+          "code": "125",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Overall Implementation Progress (IP)",
+          "code": "10",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Procurement",
+          "code": "27",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Project Management",
+          "code": "20",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Summary Global Objective Rating",
+          "code": "6",
+          "isr_date": "2015-10-06",
+          "value": "Satisfactory"
+        }
+      ],
+      "ieg_ratings": [
+        {
+          "evaldate": "2017-03-02",
+          "borrowcompliance": "Satisfactory",
+          "icrquality": "Substantial",
+          "mequality": "Modest",
+          "outcome": "Moderately Satisfactory",
+          "overallbankperf": "Moderately Satisfactory",
+          "overallborrowperf": "Satisfactory",
+          "evaluation_riskdo": "Substantial",
+          "bankqualityofsupervision": "Moderately Satisfactory",
+          "borrowimplementation": "Satisfactory",
+          "evaltype": "ES"
+        }
+      ]
+    },
+    "P120125": {
+      "id": "P120125",
+      "proj_id": "P120125",
+      "status": "Closed",
+      "loan_effective_date": "2011-09-05",
+      "isr_ratings": [
+        {
+          "name": "Counterpart Funding",
+          "code": "25",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Financial Management",
+          "code": "18",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Monitoring and Evaluation",
+          "code": "125",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Overall Implementation Progress (IP)",
+          "code": "10",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Procurement",
+          "code": "27",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        },
+        {
+          "name": "Progress towards achievement of PDO",
+          "code": "5",
+          "isr_date": "2016-11-19",
+          "value": "Moderately Satisfactory"
+        },
+        {
+          "name": "Project Management",
+          "code": "20",
+          "isr_date": "2016-11-19",
+          "value": "Satisfactory"
+        }
+      ],
+      "ieg_ratings": [
+        {
+          "evaldate": "2017-09-25",
+          "borrowcompliance": "Moderately Satisfactory",
+          "icrquality": "Substantial",
+          "mequality": "Modest",
+          "outcome": "Moderately Satisfactory",
+          "overallbankperf": "Moderately Satisfactory",
+          "overallborrowperf": "Moderately Satisfactory",
+          "evaluation_riskdo": "Substantial",
+          "bankqualityofsupervision": "Moderately Satisfactory",
+          "borrowimplementation": "Moderately Satisfactory",
+          "evaltype": "ES"
+        },
+        {
+          "evaldate": "2020-01-16",
+          "borrowcompliance": "Not Rated",
+          "icrquality": "Not Rated",
+          "mequality": "Modest",
+          "outcome": "Moderately Unsatisfactory",
+          "overallbankperf": "Moderately Unsatisfactory",
+          "overallborrowperf": "Moderately Unsatisfactory",
+          "evaluation_riskdo": "Substantial",
+          "bankqualityofsupervision": "Moderately Unsatisfactory",
+          "borrowimplementation": "Moderately Satisfactory",
+          "evaltype": "PAR"
+        }
+      ]
+    },
+    "P508686": {
+      "id": "P508686",
+      "proj_id": "P508686",
+      "status": "Pipeline"
+    },
+    "P519330": {
+      "id": "P519330",
+      "proj_id": "P519330",
+      "project_name": "Accelerating Sustainable and Clean Energy Access Transformation   - Regional Energy Access Financing Platform",
+      "status": "Active",
+      "curr_project_cost": "0",
+      "curr_total_commitment": "446000000",
+      "curr_ibrd_commitment": "0",
+      "curr_ida_commitment": "70000000",
+      "grantamt": "376000000"
+    },
+    "P518981": {
+      "id": "P518981",
+      "proj_id": "P518981",
+      "project_name": "National Community Initiatives Project",
+      "status": "Active",
+      "curr_project_cost": "0",
+      "curr_total_commitment": "20000000",
+      "curr_ibrd_commitment": "0",
+      "curr_ida_commitment": "20000000",
+      "grantamt": "0"
+    },
+    "P181737": {
+      "id": "P181737",
+      "proj_id": "P181737",
+      "project_name": "Mexico Credit Enhancement Platform for Sustainable and Resilient Transport",
+      "status": "Active",
+      "curr_project_cost": "0"
+    }
+  },
+  "facets": {}
+}

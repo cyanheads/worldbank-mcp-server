@@ -53,26 +53,91 @@ export function parseDateWindow(dateRange: string | undefined): MonthSpan | unde
   return { start: start.start, end: end.end };
 }
 
-/** Expand a singleton (including repeated endpoints) by one period at its own form. */
-export function widenSingletonWindow(dateRange: string): string | undefined {
-  const [first = '', last = first] = dateRange.toUpperCase().split(':');
+/** Ordering of period forms from coarsest to finest. */
+const FORM_RANK: Record<PeriodForm, number> = { year: 0, quarter: 1, month: 2 };
+
+/** Format one calendar month index (`year * 12 + monthIndex`) at `form`. */
+export function formatPeriodAtForm(monthIndex: number, form: PeriodForm): string {
+  const year = String(Math.floor(monthIndex / 12)).padStart(4, '0');
+  const month = monthIndex % 12;
+  if (form === 'year') return year;
+  if (form === 'quarter') return `${year}Q${Math.floor(month / 3) + 1}`;
+  return `${year}M${String(month + 1).padStart(2, '0')}`;
+}
+
+/** Format a month span as a single period or `start:end` range at `form`. */
+export function formatSpanAtForm(span: MonthSpan, form: PeriodForm): string {
+  const first = formatPeriodAtForm(span.start, form);
+  const last = formatPeriodAtForm(span.end, form);
+  return first === last ? first : `${first}:${last}`;
+}
+
+/** How a validated, non-reversed `date_range` reconciles with an explicit `frequency`. */
+export type DateRangeFrequencyResolution =
+  | { kind: 'same'; dateRange: string; windowForm: PeriodForm }
+  | { kind: 'finer'; dateRange: string; windowForm: PeriodForm }
+  | { kind: 'coarser'; suggestedDateRange: string; windowForm: PeriodForm };
+
+/**
+ * Reconcile a validated, non-reversed `date_range` with an explicit `frequency`
+ * period form. Same-form windows stay unchanged, finer frequencies rewrite the
+ * span to `frequency`'s form, and coarser frequencies report the enclosing
+ * window to send instead.
+ */
+export function resolveDateRangeFrequency(
+  dateRange: string,
+  frequency: PeriodForm,
+): DateRangeFrequencyResolution | undefined {
+  const windowForm = periodForm(dateRange.split(':')[0] ?? '');
+  const span = parseDateWindow(dateRange);
+  if (!windowForm || !span) return;
+  const delta = FORM_RANK[frequency] - FORM_RANK[windowForm];
+  if (delta === 0) return { kind: 'same', dateRange, windowForm };
+  if (delta > 0) return { kind: 'finer', dateRange: formatSpanAtForm(span, frequency), windowForm };
+  return { kind: 'coarser', suggestedDateRange: formatSpanAtForm(span, frequency), windowForm };
+}
+
+/**
+ * One alternate-form step for recovering an empty singleton `date_range`.
+ * `probes` are singleton dates tried in order; when any probe yields matching
+ * rows, `fullRange` (when set) reads the full enclosing span at that form,
+ * otherwise the probe read itself already covers the requested period.
+ */
+export type SingletonRecoveryStep = {
+  form: PeriodForm;
+  probes: readonly string[];
+  fullRange?: string;
+};
+
+/**
+ * Bounded alternate-form probe plan for an empty singleton `date_range`
+ * (including repeated endpoints like `2020:2020`), or `undefined` for a
+ * multi-period range. Every probe is a singleton so an unmatched form or
+ * out-of-coverage period answers with an 85 B empty envelope rather than
+ * dumping the whole series; a multi-period range (`YYYYQ1:YYYYQ4`,
+ * `YYYYM01:YYYYM12`) is gated behind a non-empty singleton probe.
+ */
+export function singletonRecoveryPlan(dateRange: string): SingletonRecoveryStep[] | undefined {
+  const [first = '', last = first] = dateRange.trim().toUpperCase().split(':');
   if (first !== last) return;
   const span = monthSpan(first);
-  if (!span) return;
+  const form = periodForm(first);
+  if (!span || !form) return;
 
-  const step = span.end - span.start + 1;
-  const next = span.start + step;
-  const useNext = next < 10_000 * 12;
-  const neighbor = useNext ? next : span.start - step;
-  const year = String(Math.floor(neighbor / 12)).padStart(4, '0');
-  const month = neighbor % 12;
-  const period =
-    step === 12
-      ? year
-      : step === 3
-        ? `${year}Q${month / 3 + 1}`
-        : `${year}M${String(month + 1).padStart(2, '0')}`;
-  return useNext ? `${first}:${period}` : `${period}:${first}`;
+  const year = formatPeriodAtForm(span.start, 'year');
+  if (form === 'quarter') {
+    return [{ form: 'year', probes: [year] }];
+  }
+  if (form === 'month') {
+    return [
+      { form: 'year', probes: [year] },
+      { form: 'quarter', probes: [formatPeriodAtForm(span.start, 'quarter')] },
+    ];
+  }
+  return [
+    { form: 'quarter', probes: [`${year}Q1`, `${year}Q4`], fullRange: `${year}Q1:${year}Q4` },
+    { form: 'month', probes: [`${year}M01`, `${year}M12`], fullRange: `${year}M01:${year}M12` },
+  ];
 }
 
 /** True when a period overlaps the requested window. A period that can't be placed is kept. */

@@ -418,6 +418,7 @@ describe('WorldBankApiService', () => {
           ],
         ]),
     });
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
     const ctx = createMockContext();
     const result = await service.getIndicator('NY.GDP.PCAP.CD', ctx);
     expect(result.id).toBe('NY.GDP.PCAP.CD');
@@ -425,6 +426,7 @@ describe('WorldBankApiService', () => {
     expect(result.sourceName).toBe('World Development Indicators');
     expect(result.topics).toHaveLength(1); // empty-id topic filtered out
     expect(result.topics[0]).toMatchObject({ id: '3', name: 'Economy & Growth' });
+    expect(result.metadataNotice).toBeUndefined();
   });
 
   it('getIndicator: resolves a duplicate ID to the same row search keeps', async () => {
@@ -436,6 +438,7 @@ describe('WorldBankApiService', () => {
         rawIndicatorFrom('CoCA_fexp', 'Affordability', '88', 'Food Prices for Nutrition'),
       ],
     ]);
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
     const ctx = createMockContext();
     const result = await service.getIndicator('CoCA_fexp', ctx);
     expect(result).toMatchObject({ sourceId: '88', sourceName: 'Food Prices for Nutrition' });
@@ -540,6 +543,7 @@ describe('WorldBankApiService', () => {
 
   it('getIndicator: turns a provider break tag into a line break, keeping both sides', async () => {
     mockResponse([pagingObj(), [rawWithNote('SE.PRM.INPT', SE_PRM_INPT_NOTE)]]);
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
     const ctx = createMockContext();
     const result = await service.getIndicator('SE.PRM.INPT', ctx);
     expect(result.sourceNote).toBe(
@@ -573,6 +577,7 @@ describe('WorldBankApiService', () => {
         ),
       ],
     ]);
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
     const ctx = createMockContext();
     const result = await service.getIndicator('X.TEST', ctx);
     expect(result.sourceNote).toBe('Share of adults & youth\naged <15 – — see "Notes"');
@@ -587,9 +592,274 @@ describe('WorldBankApiService', () => {
     const note =
       'Share below the poverty line (<$2.15 a day).\n\n\nStunting is height <-2 standard deviations from the median; 5 > 3.';
     mockResponse([pagingObj(), [rawWithNote('SI.POV.TEST', note)]]);
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
     const ctx = createMockContext();
     const result = await service.getIndicator('SI.POV.TEST', ctx);
     expect(result.sourceNote).toBe(note);
+  });
+
+  // ─── getIndicator series metadata (#117) ──────────────────────────────────
+
+  const XML_METADATA_NOT_FOUND =
+    '<?xml version="1.0" encoding="utf-8"?><wb:error xmlns:wb="http://www.worldbank.org"><wb:message id="160" key="Data not found.">The provided parameter value is not valid or data not found.</wb:message></wb:error>';
+
+  const SI_POV_GINI_META = {
+    page: 1,
+    pages: 1,
+    per_page: '5000',
+    total: 15,
+    source: [
+      {
+        id: '2',
+        name: 'World Development Indicators',
+        concept: [
+          {
+            id: 'Series',
+            variable: [
+              {
+                id: 'SI.POV.GINI',
+                metatype: [
+                  { id: 'Aggregationmethod', value: 'NA' },
+                  { id: 'License_Type', value: 'CC BY-4.0' },
+                  {
+                    id: 'Limitationsandexceptions',
+                    value:
+                      '<p>Gini coefficients are <b>not</b> unique &amp; cannot be summed.</p><br/>See PIP.',
+                  },
+                  {
+                    id: 'Othernotes',
+                    value: 'Draws on >2000 household surveys across 169 countries.',
+                  },
+                  { id: 'Periodicity', value: 'Annual' },
+                  { id: 'Referenceperiod', value: '1963-2025' },
+                  {
+                    id: 'Statisticalconceptandmethodology',
+                    value:
+                      'Methodology: Lorenz curve area &mdash; 0 to 100.<br/>Adjusted by household size.',
+                  },
+                  { id: 'Unitofmeasure', value: '%' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  it('getIndicator: merges series metadata unit and short fields, keeping long fields null by default', async () => {
+    mockResponse([
+      pagingObj(),
+      [
+        {
+          id: 'SI.POV.GINI',
+          name: 'Gini index',
+          unit: '',
+          source: { id: '2', value: 'World Development Indicators' },
+          sourceNote: 'Gini index measures income distribution.',
+          sourceOrganization: 'World Bank PIP',
+          topics: [{ id: '11', value: 'Poverty' }],
+        },
+      ],
+    ]);
+    mockResponse(SI_POV_GINI_META);
+
+    const result = await service.getIndicator('SI.POV.GINI', createMockContext());
+    expect(result).toMatchObject({
+      id: 'SI.POV.GINI',
+      unit: '%',
+      aggregationMethod: 'NA',
+      periodicity: 'Annual',
+      referencePeriod: '1963-2025',
+      license: 'CC BY-4.0',
+      methodology: null,
+      limitations: null,
+      otherNotes: null,
+    });
+    expect(result.metadataNotice).toBeUndefined();
+    expect(fetchWithTimeoutMock.mock.calls[1]?.[0]).toContain(
+      '/sources/2/series/SI.POV.GINI/metadata',
+    );
+  });
+
+  it('getIndicator: populates plainProse-cleaned methodology fields when includeMethodology is true', async () => {
+    mockResponse([pagingObj(), [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'WDI')]]);
+    mockResponse(SI_POV_GINI_META);
+
+    const result = await service.getIndicator('SI.POV.GINI', createMockContext(), {
+      includeMethodology: true,
+    });
+    expect(result.methodology).toBe(
+      'Methodology: Lorenz curve area &mdash; 0 to 100.\nAdjusted by household size.',
+    );
+    expect(result.limitations).toBe(
+      'Gini coefficients are not unique & cannot be summed.\n\nSee PIP.',
+    );
+    expect(result.otherNotes).toBe('Draws on >2000 household surveys across 169 countries.');
+  });
+
+  it.each([
+    [
+      'DT.DOD.DECT.CD',
+      '6',
+      'International Debt Statistics',
+      [
+        { id: 'Aggregationmethod', value: 'Sum' },
+        { id: 'Periodicity', value: 'Annual' },
+      ],
+      {
+        unit: '',
+        aggregationMethod: 'Sum',
+        periodicity: 'Annual',
+        referencePeriod: null,
+        license: null,
+        limitations: null,
+      },
+    ],
+    [
+      'CPTOTSAXN',
+      '15',
+      'Global Economic Monitor',
+      [{ id: 'Longdefinition', value: 'CPI definition' }],
+      {
+        unit: '',
+        aggregationMethod: null,
+        periodicity: null,
+        referencePeriod: null,
+        license: null,
+        limitations: null,
+      },
+    ],
+    [
+      'HD.HCI.OVRL',
+      '63',
+      'Human Capital Index',
+      [{ id: 'License_Type', value: 'CC BY-4.0' }],
+      {
+        unit: '',
+        aggregationMethod: null,
+        periodicity: null,
+        referencePeriod: null,
+        license: 'CC BY-4.0',
+        limitations: null,
+      },
+    ],
+    [
+      'NYGDPMKTPKDZ',
+      '27',
+      'GEP Economic Prospects',
+      [
+        { id: 'Aggregationmethod', value: 'GDP-weighted average' },
+        { id: 'Periodicity', value: 'Semi-annual' },
+        { id: 'Limitationsandexceptions', value: 'Fiscal year basis for select economies' },
+      ],
+      {
+        unit: '',
+        aggregationMethod: 'GDP-weighted average',
+        periodicity: 'Semi-annual',
+        referencePeriod: null,
+        license: null,
+        limitations: 'Fiscal year basis for select economies',
+      },
+    ],
+  ] as const)(
+    'getIndicator: handles sparse and metadataavailability=N sources (%s, source %s)',
+    async (id, sourceId, sourceName, metatype, expected) => {
+      mockResponse([pagingObj(), [rawIndicatorFrom(id, id, sourceId, sourceName)]]);
+      mockResponse({
+        page: 1,
+        pages: 1,
+        per_page: '5000',
+        total: metatype.length,
+        source: [
+          {
+            id: sourceId,
+            name: sourceName,
+            concept: [{ id: 'Series', variable: [{ id, metatype }] }],
+          },
+        ],
+      });
+
+      const result = await service.getIndicator(id, createMockContext(), {
+        includeMethodology: true,
+      });
+      expect(result).toMatchObject(expected);
+      expect(result.metadataNotice).toBeUndefined();
+      // Metadata request is bounded to <= 5000 ms.
+      expect(fetchWithTimeoutMock.mock.calls[1]?.[1]).toBeLessThanOrEqual(5_000);
+    },
+  );
+
+  it('getIndicator: degrades with metadataNotice on unexpected JSON shape and names all 8 fields when includeMethodology=true', async () => {
+    mockResponse([pagingObj(), [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'WDI')]]);
+    mockResponse({ unexpected: true });
+
+    const result = await service.getIndicator('SI.POV.GINI', createMockContext(), {
+      includeMethodology: true,
+    });
+    expect(result.aggregationMethod).toBeNull();
+    expect(result.methodology).toBeNull();
+    expect(result.metadataNotice).toMatch(
+      /unit, aggregationMethod, periodicity, referencePeriod, license, methodology, limitations, and otherNotes/,
+    );
+  });
+
+  it('getIndicator: treats XML id=160 metadata response as unpublished with no degradation notice', async () => {
+    mockResponse([
+      pagingObj(),
+      [rawIndicatorFrom('SE.PRM.INPT', 'Basic Inputs', '12', 'Education Statistics')],
+    ]);
+    fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
+
+    const result = await service.getIndicator('SE.PRM.INPT', createMockContext());
+    expect(result).toMatchObject({
+      unit: '',
+      aggregationMethod: null,
+      periodicity: null,
+      referencePeriod: null,
+      license: null,
+      methodology: null,
+      limitations: null,
+      otherNotes: null,
+    });
+    expect(result.metadataNotice).toBeUndefined();
+  });
+
+  it('getIndicator: degrades to catalog record with metadataNotice on metadata error and never caches it', async () => {
+    const catalogRow = [
+      pagingObj(),
+      [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'World Development Indicators')],
+    ];
+    mockResponse(catalogRow);
+    fetchWithTimeoutMock.mockRejectedValueOnce(new Error('metadata timeout'));
+    mockResponse(catalogRow);
+    mockResponse(SI_POV_GINI_META);
+
+    const first = await service.getIndicator('SI.POV.GINI', createMockContext());
+    expect(first.unit).toBe('');
+    expect(first.aggregationMethod).toBeNull();
+    expect(first.metadataNotice).toMatch(
+      /unit.*aggregationMethod.*periodicity.*referencePeriod.*license/,
+    );
+
+    const second = await service.getIndicator('SI.POV.GINI', createMockContext());
+    expect(second.unit).toBe('%');
+    expect(second.metadataNotice).toBeUndefined();
+    expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('getIndicator: rethrows caller abort during metadata fetch instead of degrading', async () => {
+    const controller = new AbortController();
+    const abortReason = new Error('caller cancelled');
+    mockResponse([pagingObj(), [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'WDI')]]);
+    fetchWithTimeoutMock.mockImplementationOnce(async () => {
+      controller.abort(abortReason);
+      throw abortReason;
+    });
+
+    await expect(
+      service.getIndicator('SI.POV.GINI', createMockContext({ signal: controller.signal })),
+    ).rejects.toBe(abortReason);
   });
 
   // ─── getCountry ───────────────────────────────────────────────────────────
@@ -978,6 +1248,7 @@ describe('WorldBankApiService', () => {
       'getIndicator: trims every name and the source organization of %s',
       async (id, row, trimmed) => {
         mockResponse([pagingObj(), [row]]);
+        fetchWithTimeoutMock.mockResolvedValueOnce({ text: async () => XML_METADATA_NOT_FOUND });
         const result = await service.getIndicator(id, createMockContext());
         expect({
           name: result.name,
@@ -1046,12 +1317,18 @@ describe('WorldBankApiService', () => {
     mockAggregateLookup();
     const ctx = createMockContext();
 
-    const afe = { id: 'AFE', iso2: 'ZH', isAggregate: true };
+    const afe = {
+      id: 'AFE',
+      iso2: 'ZH',
+      name: 'Africa Eastern and Southern',
+      isAggregate: true,
+    };
     await expect(service.lookupCountry('zh', ctx)).resolves.toEqual(afe);
     await expect(service.lookupCountry('AFE', ctx)).resolves.toEqual(afe);
     await expect(service.lookupCountry(' 1w ', ctx)).resolves.toEqual({
       id: 'WLD',
       iso2: '1W',
+      name: 'World',
       isAggregate: true,
     });
     // One listing request serves every lookup.
@@ -1113,7 +1390,7 @@ describe('WorldBankApiService', () => {
 
     expect(concurrentOutcome).toEqual({
       status: 'fulfilled',
-      value: { id: 'WLD', iso2: '1W', isAggregate: true },
+      value: { id: 'WLD', iso2: '1W', name: 'World', isAggregate: true },
     });
     expect(cancelledOutcome).toEqual({ status: 'rejected', reason: cancelled.signal.reason });
     expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(1);
@@ -1151,6 +1428,7 @@ describe('WorldBankApiService', () => {
     await expect(service.lookupCountry('1W', createMockContext())).resolves.toEqual({
       id: 'WLD',
       iso2: '1W',
+      name: 'World',
       isAggregate: true,
     });
     expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(1);
@@ -1781,6 +2059,43 @@ describe('WorldBankApiService', () => {
     expect(result.countries.map((c) => c.id)).toEqual(['COD', 'COG']);
     expect(result.total).toBe(2);
   });
+
+  it.each([
+    ['Vietnam', ['VNM']],
+    ['South Korea', ['KOR']],
+  ])(
+    'listCountries: global filter %j matches via compact name or alias',
+    async (filter, expected) => {
+      const rows = [...GLOBAL_ROWS, rawCountry('VNM', 'Viet Nam')];
+      routeByPath({ '/v2/country': [pagingObj({ total: rows.length }), rows] });
+      const result = await service.listCountries(
+        { includeAggregates: false, filter, page: 1, perPage: 50 },
+        createMockContext(),
+      );
+      expect(result.countries.map((c) => c.id)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    ['Vietnam', ['VNM']],
+    ['South Korea', ['KOR']],
+  ])(
+    'listCountries: source filter %j matches via compact name or alias target ID',
+    async (filter, expected) => {
+      const entries: Array<[string, string]> = [
+        ['VNM', 'Viet Nam'],
+        ['KOR', 'Korea, Rep.'],
+        ['PRK', "Korea, Dem. People's Rep."],
+        ['USA', 'United States'],
+      ];
+      routeByPath(sourceListingRoutes('57', entries));
+      const result = await service.listCountries(
+        { sourceId: '57', includeAggregates: false, filter, page: 1, perPage: 50 },
+        createMockContext(),
+      );
+      expect(result.countries.map((c) => c.id)).toEqual(expected);
+    },
+  );
 
   // ─── searchIndicators ─────────────────────────────────────────────────────
 
@@ -2781,6 +3096,49 @@ describe('WorldBankApiService', () => {
     expect(result.indicators[0]).toMatchObject({ sourceId: '88' });
   });
 
+  // ─── NFKD + combining-mark folding (#112) ─────────────────────────────────
+
+  it.each([
+    ['CO₂ emissions', 'CO2 emissions', ['EN.ATM.CO2E.KT', 'EN.GHG.CO2.MT.CE.AR5']],
+    ['PM₂.₅', 'PM2.5', ['EN.ATM.PM25.MC.M3']],
+    ["Cote d'Ivoire", "Côte d'Ivoire", ['CI.ACCENT.NAME', 'CI.ASCII.NAME', 'CI.ACCENT.NOTE']],
+    ['km2', 'km²', ['LND.TOTL.K2']],
+  ] as const)(
+    'searchIndicators: %j and %j return identical IDs and order',
+    async (left, right, expectedIds) => {
+      const catalog = [
+        rawIndicator('EN.GHG.CO2.MT.CE.AR5', 'Carbon dioxide (CO2) emissions (total)'),
+        rawIndicator('EN.ATM.CO2E.KT', 'CO2 emissions (kt)'),
+        rawIndicator('EN.ATM.PM25.MC.M3', 'PM2.5 air pollution, mean annual exposure'),
+        rawIndicator('CI.ACCENT.NAME', "Côte d'Ivoire primary enrollment"),
+        rawIndicator('CI.ASCII.NAME', "Cote d'Ivoire secondary enrollment"),
+        rawIndicator('CI.ACCENT.NOTE', 'West Africa trade', "Covers Côte d'Ivoire and neighbors."),
+        rawIndicator('LND.TOTL.K2', 'Total Area (in Km²)'),
+      ];
+      mockResponse([pagingObj({ total: catalog.length }), catalog]);
+
+      const a = await service.searchIndicators(
+        { query: left, page: 1, perPage: 50 },
+        createMockContext(),
+      );
+      const b = await service.searchIndicators(
+        { query: right, page: 1, perPage: 50 },
+        createMockContext(),
+      );
+      expect(a.indicators.map((i) => i.id)).toEqual(expectedIds);
+      expect(b.indicators.map((i) => i.id)).toEqual(a.indicators.map((i) => i.id));
+    },
+  );
+
+  it('searchIndicators: combining-mark-only query fails with empty_query', async () => {
+    await expect(
+      service.searchIndicators({ query: '\u0301', page: 1, perPage: 50 }, createMockContext()),
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'empty_query' },
+    });
+  });
+
   // ─── getData ──────────────────────────────────────────────────────────────
 
   it('getData: returns normalized data points with nullCount', async () => {
@@ -2920,29 +3278,209 @@ describe('WorldBankApiService', () => {
     ]);
   });
 
-  it.each([undefined, '2'])(
-    'getData: leaves unindexed GEM-looking codes unchanged outside source 15 (%s)',
+  it.each([undefined, '2', '27', '57', '80'])(
+    'getData: marks verified cross-source aggregates true on any source (%s) while keeping unindexed economies false',
     async (sourceid) => {
+      // Captures GEP source-27 shape (country.id "1E"/"EM"/"1T", countryiso3code "AME"/"EMD"/"WLT")
+      // plus source-57/80/69/58/54 codes and non-aggregate controls.
       mockResponse([
-        pagingObj({ total: 2, ...(sourceid && { sourceid }) }),
+        pagingObj({ total: 18, ...(sourceid && { sourceid }) }),
         [
-          rawDataPoint('AME', '', 'Advanced Economies', '2024'),
+          { ...rawDataPoint('1E', 'AME', 'Advanced economies', '2027'), obs_status: 'F' },
+          {
+            ...rawDataPoint('EM', 'EMD', 'Emerging market and developing economies', '2027'),
+            obs_status: 'F',
+          },
+          { ...rawDataPoint('1T', 'WLT', 'World (WBG members)', '2027'), obs_status: 'F' },
+          rawDataPoint('FCS', '', 'Fragile and conflict affected situations', '2024'),
+          rawDataPoint('OEC', '', 'High income: OECD', '2024'),
+          rawDataPoint('BCEAO', '', 'BCEAO', '2024'),
+          rawDataPoint('XCA', '', 'Central Asia', '2024'),
+          rawDataPoint('8AF', '', 'Africa', '2024'),
+          rawDataPoint('TWN', '', 'Taiwan, China', '2024'),
+          rawDataPoint('GLP', '', 'Guadeloupe', '2024'),
+          rawDataPoint('COK', '', 'Cook Islands', '2024'),
           rawDataPoint('ANT', '', 'Netherlands Antilles', '2024'),
+          rawDataPoint('YUG', '', 'Yugoslavia', '2024'),
+          rawDataPoint('SUN', '', 'USSR', '2024'),
+          rawDataPoint('ROM', '', 'Romania (legacy)', '2024'),
+          rawDataPoint('ZAR', '', 'Zaire', '2024'),
+          rawDataPoint('KSV', '', 'Kosovo (legacy)', '2024'),
+          rawDataPoint('IND_DEL', '', 'Delhi', '2024'),
+          rawDataPoint('NGE', '', 'Subnational', '2024'),
+          rawDataPoint('QQQ', '', 'Unknown', '2024'),
         ],
       ]);
       mockAggregateLookup();
       const result = await service.getData(
-        { indicatorId: 'CPTOTSAXN', countries: 'all', page: 1, perPage: 50 },
+        { indicatorId: 'NYGDPMKTPKDZ', countries: 'all', page: 1, perPage: 50 },
         createMockContext(),
       );
       expect(result.data.map((row) => [row.countryCode, row.countryIso3, row.isAggregate])).toEqual(
         [
-          ['AME', '', false],
+          ['1E', 'AME', true],
+          ['EM', 'EMD', true],
+          ['1T', 'WLT', true],
+          ['FCS', '', true],
+          ['OEC', '', true],
+          ['BCEAO', '', true],
+          ['XCA', '', true],
+          ['8AF', '', true],
+          ['TWN', '', false],
+          ['GLP', '', false],
+          ['COK', '', false],
           ['ANT', '', false],
+          ['YUG', '', false],
+          ['SUN', '', false],
+          ['ROM', '', false],
+          ['ZAR', '', false],
+          ['KSV', '', false],
+          ['IND_DEL', '', false],
+          ['NGE', '', false],
+          ['QQQ', '', false],
         ],
       );
+      expect(result.data.slice(0, 3).map((r) => r.obsStatus)).toEqual(['F', 'F', 'F']);
     },
   );
+
+  it('getData: classifies all 117 verified cross-source aggregate codes regardless of casing or field position', async () => {
+    const all117 = [
+      'AME',
+      'DEV',
+      'EMD',
+      'EDE',
+      'EDI',
+      'EDX',
+      'EAA',
+      'ECH',
+      'LAP',
+      'MNH',
+      'SAP',
+      'SSP',
+      'HIY',
+      'WLT',
+      'FCS',
+      'FTI',
+      'LNX',
+      'NOC',
+      'OEC',
+      'EEC',
+      'EER',
+      'LIX',
+      'LIO',
+      'LSA',
+      'SXN',
+      'CNI',
+      'ISD',
+      'CCA',
+      'GCA',
+      'GCN',
+      'GEA',
+      'GEE',
+      'GEJ',
+      'GEU',
+      'GLC',
+      'GNA',
+      'GOC',
+      'GSA',
+      'GSE',
+      'GSS',
+      'GWA',
+      'GWL',
+      'NAR',
+      'EAB',
+      'ECB',
+      'LCB',
+      'MEB',
+      'NAB',
+      'SAB',
+      'SSB',
+      'HIB',
+      'LIB',
+      'LMB',
+      'UMB',
+      'ASP',
+      'CIS',
+      'EUO',
+      'SAM',
+      'WAS',
+      '8AF',
+      '8AS',
+      '8EU',
+      '8LC',
+      '8NM',
+      '8OC',
+      '9CS',
+      '9ES',
+      '9EU',
+      '9LC',
+      '9NM',
+      '9OC',
+      '9SS',
+      '9WN',
+      'HAF',
+      'HAM',
+      'HAS',
+      'HEM',
+      'HEU',
+      'HWP',
+      'ANR',
+      'LCR',
+      'MCA',
+      'SCE',
+      'DFS',
+      'DNF',
+      'SID',
+      'BLX',
+      'BOT',
+      'CPI',
+      'DAC',
+      'GIJ',
+      'MLA',
+      'PCI',
+      'ROW',
+      'TOT',
+      'WIS',
+      'BCEAO',
+      'BEAC',
+      'XCA',
+      'XCB',
+      'XCF',
+      'XEA',
+      'XEC',
+      'XEE',
+      'XEF',
+      'XER',
+      'XNA',
+      'XNF',
+      'XOC',
+      'XSA',
+      'XSC',
+      'XSE',
+      'XSM',
+      'XSU',
+      'XTW',
+      'XWF',
+      'XWS',
+    ];
+    expect(new Set(all117).size).toBe(117);
+    mockResponse([
+      pagingObj({ total: all117.length, sourceid: '99' }),
+      all117.map((code, i) =>
+        i % 2 === 0
+          ? rawDataPoint(code.toLowerCase(), '', code, '2024')
+          : rawDataPoint(`X${i}`, code.toLowerCase(), code, '2024'),
+      ),
+    ]);
+    mockAggregateLookup();
+    const result = await service.getData(
+      { indicatorId: 'TEST.AGG', countries: 'all', page: 1, perPage: 200 },
+      createMockContext(),
+    );
+    expect(result.data).toHaveLength(117);
+    expect(result.data.every((row) => row.isAggregate)).toBe(true);
+  });
 
   it.each([undefined, '2024'])(
     'getData: supplements only verified GEM aggregates on both surfaces (date %s)',
@@ -3174,7 +3712,7 @@ describe('WorldBankApiService', () => {
     if (!('items' in read)) throw new Error('Expected observations');
     expect(read.indicator).toEqual({ id: 'SP.POP.TOTL', value: 'Population, total' });
     for (const row of read.items) {
-      expect(row).not.toHaveProperty('indicator');
+      expect(row.indicator).toBe(read.indicator);
       expect(row).not.toHaveProperty('unit');
       expect(row).not.toHaveProperty('decimal');
     }
@@ -3885,13 +4423,9 @@ describe('WorldBankApiService', () => {
     expect(fetchWithTimeoutMock).toHaveBeenCalledTimes(1);
   });
 
-  it('getData: confirms an empty singleton and keeps it empty if widening only finds a neighbor', async () => {
-    mockResponse([pagingObj({ total: 0, pages: 0 }), null]);
-    mockResponse([pagingObj({ total: 0, pages: 0 }), null]);
-    mockResponse([
-      pagingObj({ total: 1, pages: 1 }),
-      [rawDataPoint('US', 'USA', 'United States', '2021')],
-    ]);
+  it('getData: confirms an empty singleton and probes alternate-form singletons without widening to a range', async () => {
+    // 2020 (x2 confirmed), then 2020Q1, 2020Q4, 2020M01, 2020M12 — all empty singletons
+    for (let i = 0; i < 6; i++) mockResponse([pagingObj({ total: 0, pages: 0 }), null]);
     const result = await service.getData(
       { indicatorId: 'SP.POP.TOTL', countries: 'US', dateRange: '2020', page: 1, perPage: 50 },
       createMockContext(),
@@ -3899,7 +4433,7 @@ describe('WorldBankApiService', () => {
     expect(result).toMatchObject({ data: [], total: 0, dateFilterDropped: false });
     expect(
       fetchWithTimeoutMock.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('date')),
-    ).toEqual(['2020', '2020', '2020:2021']);
+    ).toEqual(['2020', '2020', '2020Q1', '2020Q4', '2020M01', '2020M12']);
   });
 
   it('getData: keeps an honored window total on a page past the end', async () => {
@@ -4494,6 +5028,7 @@ describe('catalog names and empty indicator searches, end to end', () => {
         },
       ],
     ]);
+    await respond({ source: [] });
     const { worldbankGetIndicator } = await import(
       '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js'
     );
@@ -4527,6 +5062,7 @@ describe('catalog names and empty indicator searches, end to end', () => {
         },
       ],
     ]);
+    await respond({ source: [] });
     const { worldbankIndicatorResource } = await import(
       '@/mcp-server/resources/definitions/worldbank-indicator.resource.js'
     );
@@ -5080,6 +5616,219 @@ describe('call deadline', () => {
 
     expect(outcome.error).toBe(reason);
     expect(inFlight?.aborted).toBe(false);
+  });
+
+  /** HTTP 200 headers delivered immediately, body stream never closes until signal aborts. */
+  const STALLED_BODY = (init: RequestInit | undefined): Promise<Response> =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              controller.error(signal.reason);
+              return;
+            }
+            signal?.addEventListener('abort', () => controller.error(signal.reason), {
+              once: true,
+            });
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+
+  it('degrades cleanly when optional /v2/sources/{s}/country stalls its body after primary data (#111)', async () => {
+    const hciPath = '/v2/country/USA%3BWLD%3BIND/indicator/HD.HCI.OVRL';
+    route({
+      [hciPath]: [
+        { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+        [rawDataPoint('IN', 'IND', 'India', '2020', 0.49)],
+      ],
+      '/v2/country': [
+        { page: 1, pages: 1, per_page: 10_000, total: 2 },
+        [rawCountry('IND', 'India'), rawCountry('USA', 'United States')],
+      ],
+      '/v2/sources/63/country': STALLED_BODY,
+    });
+
+    const outcome = track(
+      service.getData(
+        { indicatorId: 'HD.HCI.OVRL', countries: 'USA;WLD;IND', page: 1, perPage: 5 },
+        createMockContext(),
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(outcome.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.value).toMatchObject({
+      total: 22,
+      data: [{ countryIso3: 'IND', value: 0.49 }],
+    });
+    expect(outcome.value?.missingCountries).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rethrows genuine caller abort during stalled optional /v2/sources/{s}/country body (#111)', async () => {
+    const hciPath = '/v2/country/USA%3BWLD%3BIND/indicator/HD.HCI.OVRL';
+    const caller = new AbortController();
+    const reason = new Error('client disconnected');
+    route({
+      [hciPath]: [
+        { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+        [rawDataPoint('IN', 'IND', 'India', '2020', 0.49)],
+      ],
+      '/v2/country': [
+        { page: 1, pages: 1, per_page: 10_000, total: 2 },
+        [rawCountry('IND', 'India'), rawCountry('USA', 'United States')],
+      ],
+      '/v2/sources/63/country': STALLED_BODY,
+    });
+
+    const outcome = track(
+      service.getData(
+        { indicatorId: 'HD.HCI.OVRL', countries: 'USA;WLD;IND', page: 1, perPage: 5 },
+        createMockContext({ signal: caller.signal }),
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(outcome.settled).toBe(false);
+    caller.abort(reason);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toBe(reason);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('degrades cleanly when optional series metadata stalls its body (#117)', async () => {
+    route({
+      '/v2/indicator/SI.POV.GINI': [
+        pagingObj(),
+        [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'World Development Indicators')],
+      ],
+      '/v2/sources/2/series/SI.POV.GINI/metadata': STALLED_BODY,
+    });
+
+    const outcome = track(service.getIndicator('SI.POV.GINI', createMockContext()));
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(outcome.settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.value).toMatchObject({
+      id: 'SI.POV.GINI',
+      aggregationMethod: null,
+      metadataNotice: expect.stringContaining('Series metadata could not be read'),
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rethrows genuine caller abort during stalled series metadata body (#117)', async () => {
+    const caller = new AbortController();
+    route({
+      '/v2/indicator/SI.POV.GINI': [
+        pagingObj(),
+        [rawIndicatorFrom('SI.POV.GINI', 'Gini index', '2', 'World Development Indicators')],
+      ],
+      '/v2/sources/2/series/SI.POV.GINI/metadata': STALLED_BODY,
+    });
+
+    const outcome = track(
+      service.getIndicator('SI.POV.GINI', createMockContext({ signal: caller.signal })),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(outcome.settled).toBe(false);
+    caller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each<[string, Reply]>([
+    ['hanging', HOLD],
+    ['stalled-body', STALLED_BODY],
+  ])(
+    'bounds optional singleton recovery probe (%s) under 10 s sub-timeout and degrades to overlapCheckUnavailable (#105)',
+    async (_mode, probeReply) => {
+      route({
+        [`${DATA}?date=1900`]: EMPTY,
+        [`${DATA}?date=1900Q1`]: probeReply,
+      });
+
+      const outcome = track(service.getData({ ...listed, dateRange: '1900' }, createMockContext()));
+
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(outcome.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(outcome.settled).toBe(true);
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.value).toMatchObject({
+        data: [],
+        total: 0,
+        overlapCheckUnavailable: true,
+      });
+      // Two confirmed empty reads for 1900 + one bounded probe for 1900Q1.
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('caps optional singleton recovery probe to at most 1 retry on transient 503 (#105)', async () => {
+    route({
+      [`${DATA}?date=1900`]: EMPTY,
+      [`${DATA}?date=1900Q1`]: async () => new Response('error', { status: 503 }),
+    });
+
+    const outcome = track(service.getData({ ...listed, dateRange: '1900' }, createMockContext()));
+
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toBeUndefined();
+    expect(outcome.value).toMatchObject({
+      data: [],
+      total: 0,
+      overlapCheckUnavailable: true,
+    });
+    // Two confirmed empty reads for 1900 + initial 1900Q1 attempt + 1 retry.
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rethrows genuine caller abort during stalled singleton recovery probe (#105)', async () => {
+    const caller = new AbortController();
+    route({
+      [`${DATA}?date=1900`]: EMPTY,
+      [`${DATA}?date=1900Q1`]: STALLED_BODY,
+    });
+
+    const outcome = track(
+      service.getData(
+        { ...listed, dateRange: '1900' },
+        createMockContext({ signal: caller.signal }),
+      ),
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(outcome.settled).toBe(false);
+    caller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(outcome.settled).toBe(true);
+    expect(outcome.error).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

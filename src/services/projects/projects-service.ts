@@ -32,6 +32,8 @@ import { MAX_PROJECTS_PER_PAGE } from '@/services/response-budget.js';
 import { normalizeSectorNames, normalizeThemeNames } from './normalize-sector-names.js';
 import { toWdiIso2 } from './portfolio-country-codes.js';
 import type {
+  ProjectEvaluation,
+  ProjectRatings,
   ProjectSector,
   ProjectSummary,
   ProjectTheme,
@@ -83,6 +85,7 @@ const PROJECT_FIELDS = [
   'impagency',
   'regionname',
   'boardapprovaldate',
+  'loan_effective_date',
   'closingdate',
   'curr_project_cost',
   'curr_total_commitment',
@@ -91,6 +94,8 @@ const PROJECT_FIELDS = [
   'grantamt',
   'esrc_ovrl_risk_rate',
   'parentprojid',
+  'isr_ratings',
+  'ieg_ratings',
   'projectfinancialtype',
   'major_sectors',
   'project_abstract',
@@ -161,10 +166,87 @@ function toCalendarDate(value: string | null | undefined): string | null {
 }
 
 /** Amounts and sector and theme shares arrive as strings; an absent value is absent, not zero. */
-function toAmount(value: string | null | undefined): number | null {
-  if (value === null || value === undefined || value.trim() === '') return null;
+function toAmount(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
   const amount = Number(value);
   return Number.isFinite(amount) ? amount : null;
+}
+
+/**
+ * `curr_project_cost` uses `"0"` as an unpublished-cost sentinel (107 of 113
+ * active `"0"` rows and 289 of 290 closed `"0"` rows carry positive
+ * commitments), so zero maps to null while commitment and grant fields preserve
+ * real published zeros as `0`.
+ */
+function toProjectCost(value: string | number | null | undefined): number | null {
+  const amount = toAmount(value);
+  return amount === 0 ? null : amount;
+}
+
+/**
+ * Extract World Bank supervision ratings (ISR) for code `"10"` (Overall
+ * Implementation Progress) and code `"5"` (Progress towards achievement of PDO),
+ * deduplicated in upstream order. Returns null when neither code is present.
+ */
+function projectRatings(raw: RawProject): ProjectRatings | null {
+  const entries = raw.isr_ratings;
+  if (!entries?.length) return null;
+
+  const implementationProgress: string[] = [];
+  const developmentObjective: string[] = [];
+  const ipSeen = new Set<string>();
+  const pdoSeen = new Set<string>();
+  let ratedOn: string | null = null;
+
+  for (const entry of entries) {
+    if (!entry || (entry.code !== '10' && entry.code !== '5')) continue;
+    const value = entry.value?.trim();
+    if (!value) continue;
+
+    if (entry.code === '10' && !ipSeen.has(value)) {
+      ipSeen.add(value);
+      implementationProgress.push(value);
+    } else if (entry.code === '5' && !pdoSeen.has(value)) {
+      pdoSeen.add(value);
+      developmentObjective.push(value);
+    }
+
+    const date = toCalendarDate(entry.isr_date?.trim());
+    if (date && (ratedOn === null || date > ratedOn)) {
+      ratedOn = date;
+    }
+  }
+
+  if (implementationProgress.length === 0 && developmentObjective.length === 0) return null;
+  return { implementationProgress, developmentObjective, ratedOn };
+}
+
+/**
+ * Select the Independent Evaluation Group (IEG) closing evaluation with the
+ * latest `evaldate` (last entry on tie), so a superseding PAR wins over an
+ * earlier ES review. Returns null when no evaluation is published.
+ */
+function projectEvaluation(raw: RawProject): ProjectEvaluation | null {
+  const entries = raw.ieg_ratings;
+  if (!entries?.length) return null;
+
+  let best: ProjectEvaluation | null = null;
+  for (const entry of entries) {
+    if (!entry) continue;
+    const outcome = entry.outcome?.trim() || null;
+    const evaluatedOn = toCalendarDate(entry.evaldate?.trim());
+    if (outcome === null && evaluatedOn === null) continue;
+
+    if (
+      best === null ||
+      (evaluatedOn !== null && (best.evaluatedOn === null || evaluatedOn >= best.evaluatedOn)) ||
+      (evaluatedOn === null && best.evaluatedOn === null)
+    ) {
+      best = { outcome, evaluatedOn };
+    }
+  }
+  return best;
 }
 
 /**
@@ -259,8 +341,9 @@ function normalizeProject(
     borrower: raw.borrower ?? null,
     implementingAgency: raw.impagency ?? null,
     boardApprovalDate: toCalendarDate(raw.boardapprovaldate),
+    effectiveDate: toCalendarDate(raw.loan_effective_date?.trim()),
     closingDate: toCalendarDate(raw.closingdate),
-    projectCost: toAmount(raw.curr_project_cost),
+    projectCost: toProjectCost(raw.curr_project_cost),
     totalCommitment: toAmount(raw.curr_total_commitment),
     ibrdCommitment: toAmount(raw.curr_ibrd_commitment),
     idaCommitment: toAmount(raw.curr_ida_commitment),
@@ -269,6 +352,8 @@ function normalizeProject(
     financialTypes: [...new Set(raw.projectfinancialtype ?? [])],
     esRiskRating: raw.esrc_ovrl_risk_rate ?? null,
     parentProjectId: raw.parentprojid ?? null,
+    ratings: projectRatings(raw),
+    evaluation: projectEvaluation(raw),
     majorSectors: majorSectorNames(raw),
     sectors: projectSectors(raw),
     themes: includeThemes ? projectThemes(raw) : null,
@@ -533,7 +618,9 @@ export class ProjectsService {
       ...(opts.esRiskRatings?.length && {
         esrc_ovrl_risk_rate_exact: opts.esRiskRatings.join(MULTI_VALUE_SEPARATOR),
       }),
-      ...(opts.parentProjectId !== undefined && { parentprojid_exact: opts.parentProjectId }),
+      ...(opts.parentProjectId?.trim() && {
+        parentprojid_exact: opts.parentProjectId.trim().toUpperCase(),
+      }),
       ...(opts.approvedFrom !== undefined && { strdate: opts.approvedFrom }),
       ...(opts.approvedTo !== undefined && { enddate: opts.approvedTo }),
     };

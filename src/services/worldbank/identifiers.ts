@@ -8,6 +8,8 @@
  * @module services/worldbank/identifiers
  */
 
+import { isOfficialCommaCountryPair } from './country-aliases.js';
+
 /**
  * One country or aggregate code. Every entity `/country` lists has a
  * three-character ID and a two-character ISO2 code of letters and digits
@@ -26,16 +28,36 @@ export const COUNTRY_CODE_MESSAGE =
 export const COUNTRY_LIST_CONTENT = /[^\s;,|]/;
 
 /**
- * Split a `countries` value, a string or every element of an array, into codes.
- * Comma, semicolon, and pipe all separate codes, since no country or aggregate
- * code contains any of them; surrounding whitespace and blank segments drop out.
+ * Split a `countries` value, a string or every element of an array, into tokens.
+ * Semicolon, pipe, and comma separate tokens, except that the 14 official
+ * comma-containing country names (`Korea, Rep.`, `Congo, Dem. Rep.`, …) stay
+ * intact before comma splitting; surrounding whitespace and blank segments drop out.
  */
 export function splitCountryCodes(value: string | readonly string[]): string[] {
-  return [value]
-    .flat()
-    .flatMap((part) => part.split(/[;,|]/))
-    .map((code) => code.trim())
-    .filter((code) => code.length > 0);
+  const result: string[] = [];
+  for (const element of [value].flat()) {
+    for (const chunk of element.split(/[;|]/)) {
+      const trimmedChunk = chunk.trim();
+      if (!trimmedChunk) continue;
+      if (!trimmedChunk.includes(',')) {
+        result.push(trimmedChunk);
+        continue;
+      }
+      const parts = trimmedChunk.split(',');
+      for (let i = 0; i < parts.length; i++) {
+        const left = parts[i]?.trim() ?? '';
+        if (!left) continue;
+        const right = parts[i + 1]?.trim() ?? '';
+        if (right && isOfficialCommaCountryPair(left, right)) {
+          result.push(`${left}, ${right}`);
+          i++;
+          continue;
+        }
+        result.push(left);
+      }
+    }
+  }
+  return result;
 }
 
 /**
@@ -48,6 +70,49 @@ export const INDICATOR_ID = /^[A-Za-z0-9._-]+$/;
 
 export const INDICATOR_ID_MESSAGE =
   'Pass one indicator ID made of letters, digits, ".", "_", or "-" (e.g. NY.GDP.PCAP.CD), not a list of IDs. Use worldbank_search_indicators to find indicator IDs.';
+
+/** Maximum unique indicator IDs accepted in one worldbank_get_data call (standard endpoint cap). */
+export const MAX_INDICATORS_PER_QUERY = 60;
+
+/** Characters permitted in a single or delimited indicator_id string. */
+export const INDICATOR_LIST_CHARS = /^[A-Za-z0-9._,\s;|-]+$/;
+
+/** Characters permitted in an element of an indicator_id array (blank elements drop out on split). */
+export const INDICATOR_ARRAY_ITEM_CHARS = /^[A-Za-z0-9._,\s;|-]*$/;
+
+export const INDICATOR_LIST_MESSAGE =
+  'Pass 1–60 indicator IDs made of letters, digits, ".", "_", or "-" (e.g. NY.GDP.PCAP.CD), separated by commas, semicolons, or pipes, or as an array. Use worldbank_search_indicators to find indicator IDs.';
+
+/** Split an `indicator_id` string or array on commas, semicolons, and pipes, trimming and dropping blanks. */
+export function splitIndicatorIds(value: string | readonly string[]): string[] {
+  const result: string[] = [];
+  for (const element of [value].flat()) {
+    for (const chunk of element.split(/[,;|]/)) {
+      const trimmed = chunk.trim();
+      if (trimmed) result.push(trimmed);
+    }
+  }
+  return result;
+}
+
+/** True when `value` yields at least one token and every token matches {@link INDICATOR_ID}. */
+export function hasValidIndicatorIds(value: string | readonly string[]): boolean {
+  const tokens = splitIndicatorIds(value);
+  return tokens.length > 0 && tokens.every((token) => INDICATOR_ID.test(token));
+}
+
+/** Deduplicate indicator IDs case-insensitively while preserving first-seen spelling and order. */
+export function dedupeIndicatorIds(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const id of ids) {
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(id);
+  }
+  return unique;
+}
 
 /** True for the `all` keyword, which selects a whole collection rather than one item. */
 export function isAllSelector(value: string): boolean {

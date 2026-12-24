@@ -11,7 +11,7 @@ export type WbPage = {
   pages: number;
   per_page: number | string;
   total: number;
-  sourceid?: string;
+  sourceid?: string | null;
   lastupdated?: string;
 };
 
@@ -24,6 +24,31 @@ export type RawIndicator = {
   sourceNote?: string;
   sourceOrganization?: string;
   topics?: Array<{ id?: string; value?: string }>;
+};
+
+/** One `{ id, value }` entry from `/v2/sources/{source}/series/{id}/metadata`. */
+export type RawSeriesMetatype = {
+  id?: string;
+  value?: string;
+};
+
+/** Raw series metadata response from `/v2/sources/{source}/series/{id}/metadata?format=json`. */
+export type RawSeriesMetadata = {
+  page?: number | string;
+  pages?: number | string;
+  per_page?: number | string;
+  total?: number | string;
+  source?: Array<{
+    id?: string;
+    name?: string;
+    concept?: Array<{
+      id?: string;
+      variable?: Array<{
+        id?: string;
+        metatype?: RawSeriesMetatype[];
+      }>;
+    }>;
+  }>;
 };
 
 /** Raw country object from the World Bank API */
@@ -81,10 +106,31 @@ export type Indicator = {
   topics: Array<{ id: string; name: string }>;
 };
 
-/** Normalized indicator with full metadata */
+/** Normalized indicator with full catalog and series-level metadata */
 export type IndicatorDetail = Indicator & {
   unit: string;
   sourceOrganization: string;
+  aggregationMethod: string | null;
+  periodicity: string | null;
+  referencePeriod: string | null;
+  license: string | null;
+  methodology: string | null;
+  limitations: string | null;
+  otherNotes: string | null;
+  /** Present only when series metadata could not be read and catalog defaults were returned. */
+  metadataNotice?: string;
+};
+
+/** A caller-supplied country name resolved to a canonical ISO3 code. */
+export type ResolvedCountryName = {
+  input: string;
+  code: string;
+};
+
+/** A candidate country returned when a caller-supplied name is ambiguous or unmatched. */
+export type CountryCandidate = {
+  id: string;
+  name: string;
 };
 
 /** Normalized country for tool output */
@@ -103,6 +149,8 @@ export type Country = {
 
 /** Normalized data observation for tool output */
 export type DataPoint = {
+  /** Indicator ID this observation belongs to — present when multiple indicators are queried. */
+  indicatorId?: string;
   countryCode: string;
   countryIso3: string;
   countryName: string;
@@ -159,12 +207,7 @@ export type DimensionValue = { id: string; label: string };
  * version when none does, or every value with each row labelled.
  */
 export type DimensionSelection =
-  | 'requested'
-  | 'only_value'
-  | 'world_total'
-  | 'newest_with_data'
-  | 'newest'
-  | 'every_value';
+  'requested' | 'only_value' | 'world_total' | 'newest_with_data' | 'newest' | 'every_value';
 
 /** Which source served a source-scoped result and which dimension value applied. */
 export type SourceScopedDisclosure = {

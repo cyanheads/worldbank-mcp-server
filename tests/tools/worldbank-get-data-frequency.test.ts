@@ -232,6 +232,49 @@ const DEBT: Series = {
       name: 'Chile',
       values: valuesAt(quarters(1995, 2026, 1), 11, { '2026Q1': 71.5, '2025Q4': 70.25 }),
     },
+    {
+      iso3: 'USA',
+      iso2: 'US',
+      name: 'United States',
+      values: {},
+    },
+  ],
+};
+
+/** Quarterly-only series starting in Q3 of its first year, so Q1 is empty while Q4 hits. */
+const DEBT_LATE_START: Series = {
+  name: 'Late-start quarterly debt',
+  lastUpdated: '2026-09-18',
+  family: 'drop',
+  calendar: { quarter: quarters(2020, 2024, 4).filter((q) => q >= '2020Q3') },
+  iso3InCountryId: false,
+  entities: [
+    {
+      iso3: 'CHL',
+      iso2: 'CL',
+      name: 'Chile',
+      values: valuesAt(
+        quarters(2020, 2024, 4).filter((q) => q >= '2020Q3'),
+        12,
+      ),
+    },
+  ],
+};
+
+/** Monthly-only series: no annual or quarterly rows, so year recovery gates through monthly probes. */
+const MONTHLY_ONLY: Series = {
+  name: 'Monthly-only series',
+  lastUpdated: '2026-09-18',
+  family: 'drop',
+  calendar: { month: months(2020, 2024, 12) },
+  iso3InCountryId: false,
+  entities: [
+    {
+      iso3: 'KEN',
+      iso2: 'KE',
+      name: 'Kenya',
+      values: valuesAt(months(2020, 2024, 12), 13),
+    },
   ],
 };
 
@@ -241,6 +284,8 @@ const SERIES: Record<string, Series> = {
   DMGSRMRCHSACD: IMPORTS,
   'NY.GDP.PCAP.CD': GDP_PC,
   'DP.DOD.DECD.CR.BC.CD': DEBT,
+  'DP.DOD.LATE.Q': DEBT_LATE_START,
+  'TEST.MONTHLY.ONLY': MONTHLY_ONLY,
 };
 
 /** The country listing behind code completion and isAggregate. */
@@ -499,7 +544,7 @@ describe('behaviour without frequency', () => {
             [],
           ]);
         }
-        expect(url.searchParams.get('date')).toBe('1900:1901');
+        expect(url.searchParams.get('date')).toBe('1900Q1');
         if (failure === 'forbidden') return new Response('', { status: 403 });
         if (failure === 'malformed') return new Response('{');
         return Response.json([{ message: [{ id: '120', value: 'Invalid value' }] }]);
@@ -546,10 +591,35 @@ describe('behaviour without frequency', () => {
       expect(second.text).toContain('2020Q1');
       expect(past.structured.data).toEqual([]);
       expect(past.text).toContain('Page 3 is past the end');
+      // Bounded alternate-form recovery: singleton gate 2020Q1 before 2020Q1:2020Q4, never 2020:2021.
+      expect(dates().slice(0, 4)).toEqual([date_range, date_range, '2020Q1', '2020Q1:2020Q4']);
+      expect(dates()).not.toContain('2020:2021');
     },
   );
 
-  it('recovers an annual observation for an in-year quarterly singleton', async () => {
+  it('recovers a one-year window via Q4 singleton when Q1 is empty on a late-start quarterly series', async () => {
+    const { structured } = await call({
+      indicator_id: 'DP.DOD.LATE.Q',
+      countries: 'CL',
+      date_range: '2020',
+    });
+
+    expect(structured.data.map((row) => row.date)).toEqual(['2020Q4', '2020Q3']);
+    expect(dates()).toEqual(['2020', '2020', '2020Q1', '2020Q4', '2020Q1:2020Q4']);
+  });
+
+  it('recovers a one-year window on a monthly-only series via singleton month gate', async () => {
+    const { structured } = await call({
+      indicator_id: 'TEST.MONTHLY.ONLY',
+      countries: 'KE',
+      date_range: '2020',
+    });
+
+    expect(structured.data.map((row) => row.date)).toEqual(months(2020, 2020, 12));
+    expect(dates()).toEqual(['2020', '2020', '2020Q1', '2020Q4', '2020M01', '2020M01:2020M12']);
+  });
+
+  it('recovers an annual observation for an in-year quarterly singleton via containing year', async () => {
     const { structured, text } = await call({
       indicator_id: 'NY.GDP.PCAP.CD',
       countries: 'KE',
@@ -559,7 +629,46 @@ describe('behaviour without frequency', () => {
     expect(structured.data.map((row) => row.date)).toEqual(['2020']);
     expect(structured.totalCount).toBe(1);
     expect(text).toContain('2020');
+    expect(dates()).toEqual(['2020Q1', '2020Q1', '2020']);
   });
+
+  it('recovers an annual or quarterly observation for a monthly singleton without a range read', async () => {
+    const annual = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2020M01',
+    });
+    expect(annual.structured.data.map((row) => row.date)).toEqual(['2020']);
+    expect(dates()).toEqual(['2020M01', '2020M01', '2020']);
+
+    dataRequests = [];
+    const quarterly = await call({
+      indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+      countries: 'CL',
+      date_range: '2020M01',
+    });
+    expect(quarterly.structured.data.map((row) => row.date)).toEqual(['2020Q1']);
+    expect(dates()).toEqual(['2020M01', '2020M01', '2020', '2020Q1']);
+  });
+
+  it.each([
+    ['NY.GDP.PCAP.CD', 'KE', '2030'],
+    ['NY.GDP.PCAP.CD', 'KE', '2030Q1'],
+    ['NY.GDP.PCAP.CD', 'KE', '2030M01'],
+    ['DP.DOD.DECD.CR.BC.CD', 'CL', '2030'],
+    ['DP.DOD.DECD.CR.BC.CD', 'CL', '2030Q1'],
+    ['DP.DOD.DECD.CR.BC.CD', 'CL', '2030M01'],
+    ['CPTOTSAXN', 'KE', '2030'],
+    ['CPTOTSAXN', 'KE', '2030Q1'],
+    ['CPTOTSAXN', 'KE', '2030M01'],
+  ])(
+    'never sends a multi-period range for out-of-coverage singleton %s %s %s',
+    async (indicator_id, countries, date_range) => {
+      const { structured } = await call({ indicator_id, countries, date_range });
+      expect(structured).toMatchObject({ data: [], totalCount: 0 });
+      expect(dates().every((d) => d !== null && !d.includes(':'))).toBe(true);
+    },
+  );
 
   it('does not recover unknown periods or a different form from a mixed-form response', async () => {
     const indicator_id = 'DP.DOD.DECD.CR.BC.CD';
@@ -576,31 +685,31 @@ describe('behaviour without frequency', () => {
 
     expect(structured).toMatchObject({ data: [], totalCount: 0 });
     expect(text).toContain('No observations returned');
-    expect(dates()).toEqual(['2020', '2020', '2020:2021']);
+    expect(dates()).toEqual(['2020', '2020', '2020Q1']);
   });
 
   it.each([
-    ['9999', '9998:9999', '9999Q1'],
-    ['9999Q4', '9999Q3:9999Q4', '9999'],
-    ['9999M12', '9999M11:9999M12', '9999'],
+    ['9999', ['9999Q1', '9999Q1:9999Q4'], '9999Q1'],
+    ['9999Q4', ['9999'], '9999'],
+    ['9999M12', ['9999'], '9999'],
   ])(
-    'keeps the recovery window for %s inside the supported calendar',
-    async (date_range, window, matchingPeriod) => {
+    'keeps the recovery probes for %s inside the supported calendar',
+    async (date_range, recoveryDates, matchingPeriod) => {
       const indicator_id = 'DP.DOD.DECD.CR.BC.CD';
       polluted.push(
         EMPTY_ENVELOPE,
         EMPTY_ENVELOPE,
-        bodyAt(indicator_id, [['CHL', matchingPeriod]]),
+        ...recoveryDates.map(() => bodyAt(indicator_id, [['CHL', matchingPeriod]])),
       );
       const { structured } = await call({ indicator_id, countries: 'CL', date_range });
       expect(structured.data.map((row) => row.date)).toEqual([matchingPeriod]);
-      expect(dates()).toEqual([date_range, date_range, window]);
+      expect(dates()).toEqual([date_range, date_range, ...recoveryDates]);
     },
   );
 
   it('confirms a polluted recovery read at another page size and preserves the original filters', async () => {
     const indicator_id = 'DP.DOD.DECD.CR.BC.CD';
-    polluted.push(EMPTY_ENVELOPE, EMPTY_ENVELOPE, bodyAt(indicator_id, [['CHL', '2025']]));
+    polluted.push(EMPTY_ENVELOPE, EMPTY_ENVELOPE, bodyAt(indicator_id, [['CHL', '2025Q1']]));
     const { structured, text } = await call({
       indicator_id,
       countries: 'CL',
@@ -615,7 +724,7 @@ describe('behaviour without frequency', () => {
     });
     expect(text).toContain('was reduced to 4000');
     expect(text).toContain(DEBT.lastUpdated);
-    expect(dates()).toEqual(['2020', '2020', '2020:2021', '2020:2021']);
+    expect(dates()).toEqual(['2020', '2020', '2020Q1', '2020Q1', '2020Q1:2020Q4']);
     expect(dataRequests[2]?.searchParams.get('per_page')).not.toBe(
       dataRequests[3]?.searchParams.get('per_page'),
     );
@@ -626,8 +735,8 @@ describe('behaviour without frequency', () => {
     polluted.push(
       EMPTY_ENVELOPE,
       EMPTY_ENVELOPE,
-      bodyAt(indicator_id, [['CHL', '2025']]),
-      bodyAt(indicator_id, [['CHL', '2024']]),
+      bodyAt(indicator_id, [['CHL', '2025Q1']]),
+      bodyAt(indicator_id, [['CHL', '2024Q1']]),
     );
     const { isError, structured, text } = await call({
       indicator_id,
@@ -639,7 +748,7 @@ describe('behaviour without frequency', () => {
     expect(structured).toMatchObject({ data: [], totalCount: 0 });
     expect(structured.notice).toContain('could not check overlapping periods');
     expect(text).toContain('Repeat the same call');
-    expect(dates()).toEqual(['2020', '2020', '2020:2021', '2020:2021']);
+    expect(dates()).toEqual(['2020', '2020', '2020Q1', '2020Q1']);
   });
 
   it('serves a mixed-form singleton at the requested form, including a native null', async () => {
@@ -973,23 +1082,222 @@ describe('frequency without mrv or mrnev', () => {
 
 // ─── frequency with date_range, and bad values ────────────────────────────────
 
-describe('frequency input checks', () => {
-  it('rejects frequency with date_range as invalid_params before any request', async () => {
-    const { isError, structured, text } = await call({
+describe('frequency with date_range and input checks', () => {
+  it('accepts matching-form date_range + frequency with no rewrite notice on both surfaces', async () => {
+    const annual = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2023:2023',
+      frequency: 'annual',
+    });
+    expect(annual.isError).toBeFalsy();
+    expect(annual.structured.data.map((r) => r.date)).toEqual(['2023']);
+    expect(annual.structured.appliedFilters).toMatchObject({
+      dateRange: '2023:2023',
+      frequency: 'annual',
+    });
+    expect(annual.structured.notice).toBeUndefined();
+    expect(annual.text).toContain('date_range=2023:2023');
+    expect(annual.text).toContain('frequency=annual');
+    expect(dates()).toEqual(['2023:2023']);
+
+    dataRequests = [];
+    const quarterly = await call({
+      indicator_id: 'NYGDPMKTPSAKD',
+      countries: 'US',
+      date_range: '2024Q1:2024Q4',
+      frequency: 'quarterly',
+    });
+    expect(quarterly.isError).toBeFalsy();
+    expect(quarterly.structured.data.map((r) => r.date)).toEqual([
+      '2024Q4',
+      '2024Q3',
+      '2024Q2',
+      '2024Q1',
+    ]);
+    expect(quarterly.structured.appliedFilters).toMatchObject({
+      dateRange: '2024Q1:2024Q4',
+      frequency: 'quarterly',
+    });
+    expect(quarterly.structured.notice).toBeUndefined();
+    expect(dates()).toEqual(['2024Q1:2024Q4']);
+
+    dataRequests = [];
+    const monthly = await call({
       indicator_id: 'CPTOTSAXN',
       countries: 'KE',
-      frequency: 'quarterly',
-      date_range: '2024',
+      date_range: '2024M01:2024M03',
+      frequency: 'monthly',
     });
-
-    expect(isError).toBe(true);
-    expect(structured.error).toMatchObject({
-      code: JsonRpcErrorCode.ValidationError,
-      data: { reason: 'invalid_params', recovery: { hint: expect.stringMatching(/date_range/) } },
-    });
-    expect(text).toMatch(/frequency/);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(monthly.isError).toBeFalsy();
+    expect(monthly.structured.data.map((r) => r.date)).toEqual(['2024M03', '2024M02', '2024M01']);
+    expect(monthly.structured.notice).toBeUndefined();
+    expect(dates()).toEqual(['2024M01:2024M03']);
   });
+
+  it('keeps single-form overlap when frequency matches date_range form on a quarterly-only series', async () => {
+    const singleton = await call({
+      indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+      countries: 'CL',
+      date_range: '2020',
+      frequency: 'annual',
+    });
+    expect(singleton.isError).toBeFalsy();
+    expect(singleton.structured.data.map((r) => r.date)).toEqual([
+      '2020Q4',
+      '2020Q3',
+      '2020Q2',
+      '2020Q1',
+    ]);
+    expect(singleton.structured.notice).toBeUndefined();
+
+    dataRequests = [];
+    const span = await call({
+      indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+      countries: 'CL',
+      date_range: '2019:2021',
+      frequency: 'annual',
+    });
+    expect(span.isError).toBeFalsy();
+    expect(span.structured.data.map((r) => r.date)).toEqual(quarters(2019, 2021, 4));
+    expect(span.structured.notice).toBeUndefined();
+  });
+
+  it('rewrites coarser date_range to finer frequency, echoes rewritten dateRange, and names original window', async () => {
+    const yearToMonthly = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024',
+      frequency: 'monthly',
+    });
+    expect(yearToMonthly.isError).toBeFalsy();
+    expect(yearToMonthly.structured.data.map((r) => r.date)).toEqual(months(2024, 2024, 12));
+    expect(yearToMonthly.structured.appliedFilters).toMatchObject({
+      dateRange: '2024M01:2024M12',
+      frequency: 'monthly',
+    });
+    expect(yearToMonthly.structured.notice).toContain('2024');
+    expect(yearToMonthly.structured.notice).toContain('2024M01:2024M12');
+    expect(yearToMonthly.text).toContain('date_range=2024M01:2024M12');
+    expect(yearToMonthly.text).toContain('frequency=monthly');
+    expect(dates()).toEqual(['2024M01:2024M12']);
+
+    dataRequests = [];
+    const quarterToMonthly = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024Q1',
+      frequency: 'monthly',
+    });
+    expect(quarterToMonthly.structured.data.map((r) => r.date)).toEqual([
+      '2024M03',
+      '2024M02',
+      '2024M01',
+    ]);
+    expect(quarterToMonthly.structured.appliedFilters).toMatchObject({
+      dateRange: '2024M01:2024M03',
+      frequency: 'monthly',
+    });
+    expect(quarterToMonthly.structured.notice).toContain('2024Q1');
+
+    dataRequests = [];
+    const yearsToQuarterly = await call({
+      indicator_id: 'NYGDPMKTPSAKD',
+      countries: 'US',
+      date_range: '2023:2024',
+      frequency: 'quarterly',
+    });
+    expect(yearsToQuarterly.structured.data.map((r) => r.date)).toEqual(quarters(2023, 2024, 4));
+    expect(yearsToQuarterly.structured.appliedFilters).toMatchObject({
+      dateRange: '2023Q1:2024Q4',
+      frequency: 'quarterly',
+    });
+    expect(yearsToQuarterly.structured.notice).toContain('2023:2024');
+  });
+
+  it('filters strictly to finer frequency on annual-only and quarterly-only series instead of falling back', async () => {
+    const annualSeries = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2024',
+      frequency: 'monthly',
+    });
+    expect(annualSeries.isError).toBeFalsy();
+    expect(annualSeries.structured).toMatchObject({
+      data: [],
+      totalCount: 0,
+      appliedFilters: { dateRange: '2024M01:2024M12', frequency: 'monthly' },
+    });
+    expect(annualSeries.structured.notice).toContain(
+      'publishes no monthly periods — only annual ones',
+    );
+    expect(annualSeries.text).toContain('publishes no monthly periods — only annual ones');
+
+    dataRequests = [];
+    const quarterlySeries = await call({
+      indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+      countries: 'CL',
+      date_range: '2024',
+      frequency: 'monthly',
+    });
+    expect(quarterlySeries.isError).toBeFalsy();
+    expect(quarterlySeries.structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(quarterlySeries.structured.notice).toContain(
+      'publishes no monthly periods — only quarterly ones',
+    );
+  });
+
+  it('does not duplicate the whole-series all-null notice on a finer date_range that GEM null-fills', async () => {
+    const { structured } = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024',
+      frequency: 'quarterly',
+    });
+    expect(structured.data.every((r) => r.value === null)).toBe(true);
+    expect(structured.notice).toContain('Every observation in date_range "2024Q1:2024Q4" is null');
+    expect(structured.notice).not.toContain('Every observation on this page is null');
+  });
+
+  it('reports out-of-coverage date_range + matching frequency as date-range empty, not missing frequency', async () => {
+    const { structured } = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '1850:1900',
+      frequency: 'annual',
+    });
+    expect(structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(structured.notice).toContain('No observations fall inside date_range "1850:1900"');
+    expect(structured.notice).not.toContain('may not publish annual');
+  });
+
+  it.each([
+    ['2024Q1', 'annual', 'quarterly', '2024'],
+    ['2023Q3:2024Q2', 'annual', 'quarterly', '2023:2024'],
+    ['2024M01', 'quarterly', 'monthly', '2024Q1'],
+    ['2024M02:2024M05', 'quarterly', 'monthly', '2024Q1:2024Q2'],
+    ['2024M01:2025M06', 'annual', 'monthly', '2024:2025'],
+  ])(
+    'rejects coarser frequency (%s + %s) as invalid_params before any request, naming both forms and %s',
+    async (date_range, frequency, windowFormName, suggested) => {
+      const { isError, structured, text } = await call({
+        indicator_id: 'CPTOTSAXN',
+        countries: 'KE',
+        frequency,
+        date_range,
+      });
+
+      expect(isError).toBe(true);
+      expect(structured.error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_params', recovery: { hint: expect.stringMatching(/date_range/) } },
+      });
+      expect(text).toContain(frequency);
+      expect(text).toContain(windowFormName);
+      expect(text).toContain(suggested);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects a value outside the three forms at the schema, before any request', async () => {
     const { isError, structured } = await call({
@@ -1036,7 +1344,7 @@ describe('a quarter or month window whose rows are all null', () => {
     expect(structured.notice).toMatch(/Every observation in date_range "2024Q1:2024Q4" is null/);
     expect(structured.notice).toContain('2024M01:2024M12');
     expect(structured.notice).toContain('"2024"');
-    expect(structured.notice).toMatch(/frequency/);
+    expect(structured.notice).toMatch(/frequency.*date_range/);
     expect(text).toContain('Every observation in date_range "2024Q1:2024Q4" is null');
   });
 
@@ -1071,6 +1379,30 @@ describe('a quarter or month window whose rows are all null', () => {
 
     expect(cells(structured.data)).toEqual(['UGA 2026 null']);
     expect(structured.notice).toBeUndefined();
+  });
+
+  it('suppresses the notice when singleton recovery already returned an all-null row at another form, while keeping it for native all-null windows', async () => {
+    const recovered = await call({
+      indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+      countries: 'USA',
+      date_range: '2020M01',
+    });
+
+    expect(cells(recovered.structured.data)).toEqual(['USA 2020Q1 null']);
+    expect(recovered.structured.notice).toBeUndefined();
+    expect(recovered.text).not.toContain('Every observation in date_range');
+
+    const nativeNull = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024Q1',
+    });
+
+    expect(cells(nativeNull.structured.data)).toEqual(['KEN 2024Q1 null']);
+    expect(nativeNull.structured.notice).toContain(
+      'Every observation in date_range "2024Q1" is null',
+    );
+    expect(nativeNull.text).toContain('Every observation in date_range "2024Q1" is null');
   });
 });
 

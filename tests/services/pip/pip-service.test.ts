@@ -1999,4 +1999,33 @@ describe('PipService', () => {
     const result = await service.getPoverty(baseOpts, createMockContext());
     expect(result.rows[0]).toMatchObject({ surveyComparability: null, comparableSpell: null });
   });
+
+  // ─── Missing-economy disclosure (#111) ────────────────────────────────────
+
+  it('reports missingCountries in caller spelling, skipping all and modelOnly', async () => {
+    mockRows([surveyRow('BGD', 2016)]);
+    const partial = await service.getPoverty(
+      { ...baseOpts, countries: ['BGD', 'npl', 'IND'], year: '2016', fillGaps: false },
+      createMockContext(),
+    );
+    expect(partial.missingCountries).toEqual(['npl', 'IND']);
+
+    // `all` never populates missingCountries.
+    mockRows([surveyRow('BGD', 2016)]);
+    const allResult = await service.getPoverty(
+      { ...baseOpts, countries: ['all'], year: '2016', fillGaps: false },
+      createMockContext(),
+    );
+    expect(allResult.missingCountries).toEqual([]);
+
+    // `modelOnly` is excluded from missingCountries under fillGaps false.
+    await mockHttpError(404, validationBody('country', ['BGD', 'NPL']));
+    mockRows([surveyRow('BGD', 2016)]);
+    const mixed = await service.getPoverty(
+      { ...baseOpts, countries: ['AFG', 'BGD', 'NPL'], year: '2016', fillGaps: false },
+      createMockContext(),
+    );
+    expect(mixed.modelOnly).toEqual(['AFG']);
+    expect(mixed.missingCountries).toEqual(['NPL']);
+  });
 });

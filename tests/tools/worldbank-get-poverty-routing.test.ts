@@ -77,7 +77,7 @@ const REGIONS = [
 ].map(([region_code, region, grouping_type]) => ({ region_code, region, grouping_type }));
 
 /** Surveyed economies in these fixtures — the ones `/pip` accepts by code. */
-const SURVEYED = ['BOL', 'CHN', 'IND', 'KEN', 'NGA', 'PHL', 'SSD', 'USA'];
+const SURVEYED = ['ARG', 'BGD', 'BOL', 'CHN', 'IND', 'KEN', 'NGA', 'NPL', 'PHL', 'SSD', 'USA'];
 
 /** Economies PIP publishes only as model estimates: in `country=all`, never accepted by code. */
 const MODEL_ONLY = ['AFG', 'GUM'];
@@ -93,6 +93,10 @@ const COUNTRY_LIST = [...SURVEYED, ...MODEL_ONLY].map((country_code) => ({
 
 /** The World Bank country listing behind two-character code resolution. */
 const WB_COUNTRIES = [
+  ['BGD', 'BD', 'SAS'],
+  ['NPL', 'NP', 'SAS'],
+  ['IND', 'IN', 'SAS'],
+  ['AFG', 'AF', 'SAS'],
   ['NGA', 'NG', 'SSF'],
   ['KEN', 'KE', 'SSF'],
   ['GUM', 'GU', 'EAS'],
@@ -1880,5 +1884,122 @@ describe('worldbank_get_poverty routing', () => {
       ['NGA', 2026, 'extrapolation'],
     ]);
     expect(structured.appliedFilters.countries).toBe('all');
+  });
+
+  // ─── #111: missing-economy disclosure in caller spelling ──────────────────
+
+  it('names missing economies on fill_gaps=false across pages and preserves ISO2 caller spelling', async () => {
+    serve((params) =>
+      params.get('fill_gaps') === 'false' && params.get('year') === '2016'
+        ? [surveyRow('BGD', 2016)]
+        : [],
+    );
+
+    const iso3Page1 = await call({
+      countries: 'BGD,NPL,IND',
+      year: '2016',
+      fill_gaps: false,
+      page: 1,
+      per_page: 1,
+    });
+    expect(iso3Page1.structured.notice).toContain('No estimates returned for NPL, IND.');
+    expect(iso3Page1.text).toContain('No estimates returned for NPL, IND.');
+
+    const iso3PastEnd = await call({
+      countries: 'BGD,NPL,IND',
+      year: '2016',
+      fill_gaps: false,
+      page: 2,
+      per_page: 1,
+    });
+    expect(iso3PastEnd.structured.notice).toContain('Page 2 is past the end');
+    expect(iso3PastEnd.structured.notice).toContain('No estimates returned for NPL, IND.');
+    expect(iso3PastEnd.text).toContain('No estimates returned for NPL, IND.');
+
+    const iso2 = await call({
+      countries: 'bd,np,in',
+      year: '2016',
+      fill_gaps: false,
+    });
+    expect(iso2.structured.notice).toContain('No estimates returned for np, in.');
+    expect(iso2.structured.notice).not.toContain('bd');
+    expect(iso2.text).toContain('No estimates returned for np, in.');
+  });
+
+  it('names missing economies under welfare_type, reporting_level, population_share, MRV, and aggregate gaps without falsely flagging IDX', async () => {
+    // welfare_type=consumption omits USA
+    serve(() => [surveyRow('BGD', 2016, { welfare_type: 'consumption' })]);
+    const welfare = await call({
+      countries: 'BGD,USA',
+      year: '2016',
+      welfare_type: 'consumption',
+      fill_gaps: false,
+    });
+    expect(welfare.structured.notice).toContain('No estimates returned for USA.');
+    expect(welfare.text).toContain('No estimates returned for USA.');
+
+    // reporting_level=national omits ARG
+    serve(() => [surveyRow('USA', 2019, { reporting_level: 'national' })]);
+    const level = await call({
+      countries: 'ARG,USA',
+      year: '2019',
+      reporting_level: 'national',
+      fill_gaps: false,
+    });
+    expect(level.structured.notice).toContain('No estimates returned for ARG.');
+
+    // population_share omits NPL, IND
+    serve(() => [surveyRow('BGD', 2016)]);
+    const popshare = await call({
+      countries: 'BGD,NPL,IND',
+      year: '2016',
+      population_share: 0.4,
+      fill_gaps: false,
+    });
+    expect(popshare.structured.notice).toContain('No estimates returned for NPL, IND.');
+
+    // MRV omits economy with no matching survey
+    serve(() => [surveyRow('BGD', 2022)]);
+    const mrv = await call({
+      countries: 'BGD,NPL',
+      year: 'MRV',
+      fill_gaps: false,
+    });
+    expect(mrv.structured.notice).toContain('No estimates returned for NPL.');
+
+    // Aggregate gap preserves WDI group spellings (LMC, IDX, EAS, WLD, FCVY) and matches returned IDA -> IDX
+    serve(
+      () => [],
+      (params) => (params.get('group_by') === 'ida' ? [groupRow('IDA', 'IDA', 2020)] : []),
+    );
+    const groups = await call({
+      countries: 'WLD,EAS,LMC,IDX,FCVY',
+      year: '2020',
+    });
+    expect(groups.structured.notice).toContain('No estimates returned for WLD, EAS, LMC, FCVY.');
+    expect(groups.structured.notice).not.toContain('IDX');
+    expect(groups.text).toContain('No estimates returned for WLD, EAS, LMC, FCVY.');
+  });
+
+  it('never double-names modelOnly economies under fill_gaps=false', async () => {
+    serve((params) => (params.get('country') === 'BGD' ? [surveyRow('BGD', 2016)] : undefined));
+
+    const afgBgd = await call({
+      countries: 'AFG,BGD',
+      year: '2016',
+      fill_gaps: false,
+    });
+    expect(afgBgd.structured.notice).toContain('PIP publishes AFG only as a gap-filled');
+    expect(afgBgd.structured.notice).not.toContain('No estimates returned for');
+
+    serve((params) => (params.get('country') === 'BGD,NPL' ? [surveyRow('BGD', 2016)] : undefined));
+    const afgBgdNpl = await call({
+      countries: 'AFG,BGD,NPL',
+      year: '2016',
+      fill_gaps: false,
+    });
+    expect(afgBgdNpl.structured.notice).toContain('PIP publishes AFG only as a gap-filled');
+    expect(afgBgdNpl.structured.notice).toContain('No estimates returned for NPL.');
+    expect(afgBgdNpl.structured.notice).not.toContain('No estimates returned for AFG');
   });
 });

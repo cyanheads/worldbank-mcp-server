@@ -645,6 +645,8 @@ describe('worldbankListCountries', () => {
     );
     const shape = worldbankListCountries.input.shape as Record<string, { description?: string }>;
     expect(shape.filter?.description).toMatch(/every word/);
+    expect(shape.filter?.description).toMatch(/Vietnam/);
+    expect(shape.filter?.description).toMatch(/South Korea/);
     expect(shape.filter?.description).toMatch(/include_aggregates=true/);
     expect(shape.source_id?.description).toMatch(/filter applies/);
     expect(worldbankListCountries.description).toMatch(/source_id=50 with filter="Kenya"/);

@@ -17,6 +17,13 @@ const indicator = {
   id: hostile,
   name: hostile,
   unit: hostile,
+  aggregationMethod: hostile,
+  periodicity: hostile,
+  referencePeriod: hostile,
+  license: hostile,
+  methodology: hostile,
+  limitations: hostile,
+  otherNotes: hostile,
   sourceId: hostile,
   sourceName: hostile,
   sourceOrganization: hostile,
@@ -37,7 +44,7 @@ describe('catalog Markdown literals', () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual(indicator);
     const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
-    expect(text.split(encoded)).toHaveLength(10);
+    expect(text.split(encoded)).toHaveLength(17);
   });
   it.each([
     [

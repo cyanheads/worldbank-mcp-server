@@ -50,6 +50,7 @@ const mockDataResult = {
     },
   ],
   indicator: { id: 'NY.GDP.PCAP.CD', name: 'GDP per capita (current US$)' },
+  indicators: [{ id: 'NY.GDP.PCAP.CD', name: 'GDP per capita (current US$)' }],
   total: 3,
   page: 1,
   pages: 1,
@@ -61,9 +62,12 @@ const mockDataResult = {
  * A getData stub resolving with `result`, echoing the requested page size as the
  * served one — the service's answer for any size up to its cap.
  */
-function servesAsAsked(result: object) {
+function servesAsAsked(result: Record<string, unknown>) {
   return vi.fn().mockImplementation(async (opts: { perPage: number }) => ({
     perPage: opts.perPage,
+    ...(result.indicator !== undefined && !result.indicators
+      ? { indicators: [result.indicator] }
+      : {}),
     ...result,
   }));
 }
@@ -624,6 +628,7 @@ describe('worldbankGetData', () => {
     const domainResult = {
       data: mockDataResult.data,
       indicator: mockDataResult.indicator,
+      indicators: mockDataResult.indicators,
       nullCount: mockDataResult.nullCount,
     };
     const blocks = worldbankGetData.format!(domainResult);
@@ -660,6 +665,7 @@ describe('worldbankGetData', () => {
         },
       ],
       indicator: mockDataResult.indicator,
+      indicators: mockDataResult.indicators,
       nullCount: 0,
     };
     const blocks = worldbankGetData.format!(domainResult);
@@ -705,7 +711,7 @@ describe('worldbankGetData', () => {
    * catalog lookup that places it finds rows for `all`, which blamed valid country
    * codes. `/` and `%` reach a path upstream answers with HTTP 404.
    */
-  it.each([['a/b'], ['NY.GDP.PCAP.CD%3BSP.POP.TOTL'], ['NY.GDP.PCAP.CD;SP.POP.TOTL']])(
+  it.each([['a/b'], ['NY.GDP.PCAP.CD%3BSP.POP.TOTL'], ['NY.GDP.PCAP.CD SP.POP.TOTL'], [';,']])(
     'rejects indicator_id %j at the schema, pointing at the search tool',
     async (indicatorId) => {
       const { worldbankGetData } = await import(
@@ -769,11 +775,14 @@ describe('worldbankGetData', () => {
     const { worldbankGetData } = await import(
       '@/mcp-server/tools/definitions/worldbank-get-data.tool.js'
     );
-    const property = z.toJSONSchema(worldbankGetData.input).properties?.indicator_id;
-    const pattern = typeof property === 'object' ? property.pattern : undefined;
-    expect(pattern).toBeDefined();
-    const re = new RegExp(pattern ?? '');
+    const property = z.toJSONSchema(worldbankGetData.input).properties?.indicator_id as
+      | { anyOf?: Array<{ type?: string; pattern?: string }> }
+      | undefined;
+    const stringArm = property?.anyOf?.find((arm) => arm.type === 'string');
+    expect(stringArm?.pattern).toBeDefined();
+    const re = new RegExp(stringArm?.pattern ?? '');
     expect(re.test('NY.GDP.PCAP.CD')).toBe(true);
+    expect(re.test('NY.GDP.PCAP.CD;SP.POP.TOTL')).toBe(true);
     expect(['a/b', 'A%3BB'].some((id) => re.test(id))).toBe(false);
   });
 
@@ -1184,6 +1193,7 @@ describe('worldbankGetData', () => {
     const domainResult = {
       data: mockDataResult.data,
       indicator: mockDataResult.indicator,
+      indicators: mockDataResult.indicators,
       nullCount: mockDataResult.nullCount,
     };
     const blocks = worldbankGetData.format!(domainResult);
@@ -1200,6 +1210,7 @@ describe('worldbankGetData', () => {
     const withStatus = {
       data: [{ ...usRow, obsStatus: 'E', value: 12345.67 }],
       indicator: mockDataResult.indicator,
+      indicators: mockDataResult.indicators,
       nullCount: 0,
     };
     const blocks = worldbankGetData.format!(withStatus);
@@ -1210,7 +1221,7 @@ describe('worldbankGetData', () => {
   // ─── Source-scoped data ───────────────────────────────────────────────────
 
   const archiveNote =
-    'Not from the standard World Bank data endpoint, which does not serve "SM.POP.REFG.OR": these values come from this source\'s own dataset through the source-scoped data API, and may be archived or superseded figures.';
+    'Not from the standard World Bank data endpoint, which does not serve "SM.POP.REFG.OR": these values come from this source\'s own dataset through the source-scoped data API, and may be archived or superseded figures. The source-scoped API publishes no observation status (obsStatus is always empty, so forecasts are unmarked).';
 
   const sudanRow = (
     date: string,
@@ -1305,6 +1316,7 @@ describe('worldbankGetData', () => {
         },
       ],
       indicator: { id: '1000000', name: 'GDP' },
+      indicators: [{ id: '1000000', name: 'GDP' }],
       nullCount: 0,
       sourceScoped: {
         sourceId: '78',
@@ -1328,6 +1340,7 @@ describe('worldbankGetData', () => {
     const blocks = worldbankGetData.format!({
       data: [{ ...usRow }],
       indicator: { id: 'X.ONE', name: 'One' },
+      indicators: [{ id: 'X.ONE', name: 'One' }],
       nullCount: 0,
       sourceScoped: {
         sourceId: '99',
@@ -1779,5 +1792,66 @@ describe('worldbankGetData', () => {
     expect(result.isError).toBeFalsy();
     expect(getData.mock.calls[0]?.[0]).toMatchObject({ perPage: 5 });
     expect(result.structuredContent).toMatchObject({ appliedFilters: { perPage: 5 } });
+  });
+
+  it('passes rewritten dateRange + strictFrequency when frequency is finer than date_range, and rejects coarser pre-request', async () => {
+    const getData = servesAsAsked(mockDataResult);
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({ getData } as never);
+    const { worldbankGetData } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-data.tool.js'
+    );
+
+    const finer = await runToolContract(
+      worldbankGetData,
+      { indicator_id: 'CPTOTSAXN', countries: 'KE', date_range: '2024', frequency: 'monthly' },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(finer.isError).toBeFalsy();
+    expect(getData).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dateRange: '2024M01:2024M12',
+        frequency: 'month',
+        strictFrequency: true,
+      }),
+      expect.anything(),
+    );
+    expect(finer.structuredContent).toMatchObject({
+      appliedFilters: { dateRange: '2024M01:2024M12', frequency: 'monthly' },
+      notice: expect.stringContaining('2024'),
+    });
+
+    getData.mockClear();
+    const coarser = await runToolContract(
+      worldbankGetData,
+      { indicator_id: 'CPTOTSAXN', countries: 'KE', date_range: '2024Q1', frequency: 'annual' },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(coarser.isError).toBe(true);
+    expect(coarser.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'invalid_params' } },
+    });
+    expect(getData).not.toHaveBeenCalled();
+
+    const reversed = await runToolContract(
+      worldbankGetData,
+      { indicator_id: 'CPTOTSAXN', countries: 'KE', date_range: '2024:2023', frequency: 'monthly' },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(reversed.isError).toBe(true);
+    expect(reversed.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'reversed_date_range' } },
+    });
+    expect(getData).not.toHaveBeenCalled();
+  });
+
+  it('documents source-scoped obsStatus omission in obsStatus output schema and aligns tool description', async () => {
+    const { worldbankGetData } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-data.tool.js'
+    );
+    const obsStatusDesc = worldbankGetData.output.shape.data.element.shape.obsStatus.description;
+    expect(obsStatusDesc).toMatch(/source-scoped/i);
+    expect(worldbankGetData.description).toMatch(/frequency.*date_range/i);
+    expect(worldbankGetData.description).toMatch(/obsStatus/);
   });
 });

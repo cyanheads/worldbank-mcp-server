@@ -55,6 +55,30 @@ export interface RawTheme1 extends RawTheme {
 }
 
 /**
+ * One Bank supervision rating entry inside `isr_ratings`. Code `"10"` is
+ * Overall Implementation Progress (IP) and code `"5"` is Progress towards
+ * achievement of PDO; other codes cover sub-ratings such as financial
+ * management and procurement.
+ */
+export interface RawIsrRating {
+  code?: string | null;
+  isr_date?: string | null;
+  name?: string | null;
+  value?: string | null;
+}
+
+/**
+ * One Independent Evaluation Group (IEG) closing evaluation entry inside
+ * `ieg_ratings`. Older closed operations can carry an `ES` entry followed by a
+ * superseding `PAR` entry.
+ */
+export interface RawIegRating {
+  evaldate?: string | null;
+  evaltype?: string | null;
+  outcome?: string | null;
+}
+
+/**
  * One project record, as the endpoint returns it under the requested `fl` field
  * list. Every field is optional: coverage is uneven across a portfolio that
  * reaches back to 1947. Measured over all 28,074 records, only `id`,
@@ -85,12 +109,15 @@ export interface RawProject {
   countryname?: string | null;
   curr_ibrd_commitment?: string | null;
   curr_ida_commitment?: string | null;
-  curr_project_cost?: string | null;
+  curr_project_cost?: string | number | null;
   curr_total_commitment?: string | null;
   esrc_ovrl_risk_rate?: string | null;
   grantamt?: string | null;
   id?: string | null;
+  ieg_ratings?: RawIegRating[] | null;
   impagency?: string | null;
+  isr_ratings?: RawIsrRating[] | null;
+  loan_effective_date?: string | null;
   major_sectors?: RawMajorSector[] | null;
   parentprojid?: string | null;
   pdo?: string | null;
@@ -151,6 +178,24 @@ export interface ProjectTheme {
   percent: number | null;
 }
 
+/** World Bank supervision ratings from the latest Implementation Status Report (ISR). */
+export interface ProjectRatings {
+  /** Progress toward the development objective (ISR code `"5"`), deduplicated in upstream order. */
+  developmentObjective: string[];
+  /** Overall implementation progress (ISR code `"10"`), deduplicated in upstream order. */
+  implementationProgress: string[];
+  /** ISR rating date as `YYYY-MM-DD`, narrowed from `isr_date`. */
+  ratedOn: string | null;
+}
+
+/** Independent Evaluation Group (IEG) closing evaluation, from the latest entry by `evaldate`. */
+export interface ProjectEvaluation {
+  /** Evaluation date as `YYYY-MM-DD`, narrowed from `evaldate`. */
+  evaluatedOn: string | null;
+  /** IEG outcome rating, e.g. `Moderately Satisfactory`. */
+  outcome: string | null;
+}
+
 /** One project as the tool layer consumes it. */
 export interface ProjectSummary {
   /**
@@ -159,7 +204,10 @@ export interface ProjectSummary {
    * `includeAbstract` filter separates.
    */
   abstract: string | null;
-  /** Board approval date as `YYYY-MM-DD`, narrowed from the upstream timestamp. */
+  /**
+   * Board approval date as `YYYY-MM-DD`, narrowed from the upstream timestamp;
+   * on a Pipeline project it is the scheduled date, past or future.
+   */
   boardApprovalDate: string | null;
   borrower: string | null;
   closingDate: string | null;
@@ -171,8 +219,12 @@ export interface ProjectSummary {
    */
   countryCodes: string[];
   countryName: string;
+  /** Loan effectiveness date as `YYYY-MM-DD`, narrowed from `loan_effective_date`. */
+  effectiveDate: string | null;
   /** Overall environmental and social risk code as published. */
   esRiskRating: string | null;
+  /** Independent Evaluation Group (IEG) closing evaluation; null when none is published. */
+  evaluation: ProjectEvaluation | null;
   /** `IBRD`, `IDA`, `Grants`, or `Other`; a project may carry more than one. */
   financialTypes: string[];
   /**
@@ -193,8 +245,10 @@ export interface ProjectSummary {
   /** Project development objective (`pdo`) as plain text, trimmed; null when none is published. */
   objective: string | null;
   parentProjectId: string | null;
-  /** Reported cost in USD, including Bank and non-Bank funding. */
+  /** Reported project cost in USD; null when no cost is published (including upstream `"0"` sentinels). */
   projectCost: number | null;
+  /** World Bank supervision ratings (ISR); null when neither IP nor PDO rating is published. */
+  ratings: ProjectRatings | null;
   regionName: string;
   /** Sub-sectors in upstream order, each under its major sector; empty when none are published. */
   sectors: ProjectSector[];

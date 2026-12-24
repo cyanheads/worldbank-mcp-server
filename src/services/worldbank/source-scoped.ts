@@ -106,6 +106,7 @@ export function defaultSelection(
 
 /** One source-scoped observation, normalized. */
 export type ScopedRow = {
+  indicatorId?: string;
   countryId: string;
   countryName: string;
   period: string;
@@ -114,10 +115,10 @@ export type ScopedRow = {
 };
 
 /**
- * Pick a row's country, time, and dimension out of its `variable[]` by concept
- * name — upstream orders the tuple differently from one request to the next — with
- * the country name and dimension label normalized as listings are. A row without a
- * country or a time can't be placed and yields `undefined`.
+ * Pick a row's country, series, time, and dimension out of its `variable[]` by
+ * concept name — upstream orders the tuple differently from one request to the
+ * next — with the country name and dimension label normalized as listings are. A
+ * row without a country or a time can't be placed and yields `undefined`.
  */
 export function readRow(
   raw: RawSourceObservation,
@@ -129,8 +130,10 @@ export function readRow(
   const country = byConcept.get('country');
   const time = byConcept.get('time');
   if (!country?.id || !time?.id) return;
+  const series = byConcept.get('series');
   const extra = dimensionConcept ? byConcept.get(dimensionConcept.toLowerCase()) : undefined;
   return {
+    ...(series?.id && { indicatorId: series.id }),
     countryId: country.id,
     countryName: normalizeLabel(country.value ?? ''),
     period: periodFromToken(time.id),
@@ -154,29 +157,41 @@ export function newestVersionWithData(
 }
 
 /**
- * How the latest-value selection reads a source-scoped row. Each country and
- * dimension value is its own series, so an unpinned dimension answers `mrnev`
- * with every value's own latest periods.
+ * How the latest-value selection reads a source-scoped row. Each indicator,
+ * country, and dimension value is its own series, so multi-indicator and
+ * unpinned-dimension calls answer `mrnev` with every series' own latest periods.
  */
 export const SCOPED_ROW_READER: RowReader<ScopedRow> = {
-  series: (row) => `${row.countryId}|${row.dimension?.id ?? ''}`,
+  series: (row) =>
+    row.indicatorId
+      ? `${row.indicatorId}|${row.countryId}|${row.dimension?.id ?? ''}`
+      : `${row.countryId}|${row.dimension?.id ?? ''}`,
   period: (row) => row.period,
   hasValue: (row) => row.value !== null,
 };
 
 /**
- * Order rows the way the standard endpoint does — country name, then newest period
- * first — with dimension values in the source's listing order. Upstream's own
- * order changes with the shape of the request, so it can't be paginated as-is.
+ * Order rows by requested indicator order first (when supplied), then the way
+ * the standard endpoint does — country name, newest period first — with
+ * dimension values in the source's listing order. Upstream's own order changes
+ * with the shape of the request and reorders multi-series queries, so it can't
+ * be paginated as-is.
  */
 export function sortRows(
   rows: readonly ScopedRow[],
   values: readonly DimensionValue[],
+  indicatorOrder: readonly string[] = [],
 ): ScopedRow[] {
+  const indicatorPosition = new Map(indicatorOrder.map((id, index) => [id.toLowerCase(), index]));
+  const indicatorRank = (row: ScopedRow) =>
+    indicatorPosition.size === 0
+      ? 0
+      : (indicatorPosition.get(row.indicatorId?.toLowerCase() ?? '') ?? indicatorPosition.size);
   const position = new Map(values.map((value, index) => [value.id.toLowerCase(), index]));
   const rank = (row: ScopedRow) => position.get(row.dimension?.id.toLowerCase() ?? '') ?? -1;
-  return [...rows].sort(
+  return rows.toSorted(
     (a, b) =>
+      indicatorRank(a) - indicatorRank(b) ||
       a.countryName.localeCompare(b.countryName, 'en') ||
       a.countryId.localeCompare(b.countryId) ||
       comparePeriodsDesc(a.period, b.period) ||

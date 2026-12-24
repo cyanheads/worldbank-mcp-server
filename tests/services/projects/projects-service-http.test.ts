@@ -113,7 +113,7 @@ describe('ProjectsService over the real fetch and retry path', () => {
     expect(probe.has('status_exact')).toBe(false);
   });
 
-  it('projects and renders published portfolio metadata, zero cost, and absent fields', async () => {
+  it('projects and renders published portfolio metadata, unpublished zero cost, and absent fields', async () => {
     initProjectsService({} as never, createInMemoryStorage());
     fetchMock.mockResolvedValueOnce(
       Response.json({
@@ -125,8 +125,21 @@ describe('ProjectsService over the real fetch and retry path', () => {
             curr_total_commitment: '5000000',
             esrc_ovrl_risk_rate: 'M',
             parentprojid: 'P180547',
+            loan_effective_date: '2025-05-01',
+            isr_ratings: [
+              { code: '10', name: 'IP', isr_date: '2026-01-15', value: 'Satisfactory' },
+              { code: '5', name: 'PDO', isr_date: '2026-01-15', value: 'Satisfactory' },
+            ],
+            ieg_ratings: [{ evaldate: '2026-06-01', outcome: 'Moderately Satisfactory' }],
           },
-          P519330: { id: 'P519330', curr_project_cost: '0' },
+          P519330: {
+            id: 'P519330',
+            curr_project_cost: '0',
+            curr_total_commitment: '446000000',
+            curr_ibrd_commitment: '0',
+            curr_ida_commitment: '70000000',
+            grantamt: '376000000',
+          },
           P510604: {
             id: 'P510604',
             countryname: 'Eastern and Southern Africa',
@@ -148,24 +161,53 @@ describe('ProjectsService over the real fetch and retry path', () => {
           parentProjectId: 'P180547',
           borrower: null,
           implementingAgency: null,
+          effectiveDate: '2025-05-01',
+          ratings: {
+            implementationProgress: ['Satisfactory'],
+            developmentObjective: ['Satisfactory'],
+            ratedOn: '2026-01-15',
+          },
+          evaluation: { outcome: 'Moderately Satisfactory', evaluatedOn: '2026-06-01' },
         },
-        { id: 'P519330', projectCost: 0, esRiskRating: null, parentProjectId: null },
+        {
+          id: 'P519330',
+          projectCost: null,
+          totalCommitment: 446_000_000,
+          ibrdCommitment: 0,
+          idaCommitment: 70_000_000,
+          grantAmount: 376_000_000,
+          esRiskRating: null,
+          parentProjectId: null,
+          effectiveDate: null,
+          ratings: null,
+          evaluation: null,
+        },
         {
           id: 'P510604',
           countryName: 'Eastern and Southern Africa',
           borrower: 'Eastern Africa Power Pool',
           implementingAgency: 'Eastern Africa Power Pool General Secretariat',
           projectCost: null,
+          effectiveDate: null,
+          ratings: null,
+          evaluation: null,
         },
       ],
     });
     const content = result.content
       .flatMap((block) => (block.type === 'text' ? [block.text] : []))
       .join('\n');
+    expect(content).not.toContain('**projectCost:** 0 USD');
     for (const field of [
       '**projectCost:** 10,000,000,000 USD',
-      '**projectCost:** 0 USD',
       '**projectCost:** null',
+      'ibrdCommitment 0',
+      '**effectiveDate:** 2025-05-01',
+      '**effectiveDate:** null',
+      '**ratings:** implementationProgress Satisfactory · developmentObjective Satisfactory · ratedOn 2026-01-15',
+      '**ratings:** null',
+      '**evaluation:** outcome Moderately Satisfactory · evaluatedOn 2026-06-01',
+      '**evaluation:** null',
       '**esRiskRating:** M',
       '**esRiskRating:** null',
       '**parentProjectId:** P180547',
@@ -185,6 +227,9 @@ describe('ProjectsService over the real fetch and retry path', () => {
         'curr_project_cost',
         'esrc_ovrl_risk_rate',
         'parentprojid',
+        'loan_effective_date',
+        'isr_ratings',
+        'ieg_ratings',
       ]),
     );
   });
@@ -284,9 +329,43 @@ describe('ProjectsService over the real fetch and retry path', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('treats empty es_risk_rating and blank parent_project_id as unset, and uppercases padded parent_project_id', async () => {
+    initProjectsService({} as never, createInMemoryStorage());
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ total: '0', projects: {} }))
+      .mockResolvedValueOnce(Response.json({ total: '1', projects: {} }));
+
+    const blankResult = await runToolContract(worldbankSearchProjects, {
+      es_risk_rating: [],
+      parent_project_id: '   ',
+    });
+    expect(blankResult.isError).toBeFalsy();
+    const blankFilters = (
+      blankResult.structuredContent as { appliedFilters: Record<string, unknown> }
+    ).appliedFilters;
+    expect(blankFilters).not.toHaveProperty('esRiskRating');
+    expect(blankFilters).not.toHaveProperty('parentProjectId');
+    expect((blankResult.structuredContent as { notice?: string }).notice).not.toMatch(
+      /es_risk_rating|parent_project_id/,
+    );
+    const firstParams = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+    expect(firstParams.has('esrc_ovrl_risk_rate_exact')).toBe(false);
+    expect(firstParams.has('parentprojid_exact')).toBe(false);
+
+    const lowerResult = await runToolContract(worldbankSearchProjects, {
+      parent_project_id: ' p176758 ',
+    });
+    expect(lowerResult.isError).toBeFalsy();
+    expect(lowerResult.structuredContent).toMatchObject({
+      appliedFilters: { parentProjectId: 'P176758' },
+    });
+    const secondParams = new URL(String(fetchMock.mock.calls[1]?.[0])).searchParams;
+    expect(secondParams.get('parentprojid_exact')).toBe('P176758');
+  });
+
   it.each([
     [{ es_risk_rating: ['H', 'h'] }, ['es_risk_rating', 1], 'invalid_value'],
-    [{ es_risk_rating: [] }, ['es_risk_rating'], 'too_small'],
+    [{ parent_project_id: 'bad' }, ['parent_project_id'], 'invalid_format'],
     [{ parent_project_id: 'P176758^P180547' }, ['parent_project_id'], 'invalid_format'],
   ])('rejects malformed portfolio filters before querying: %j', async (input, path, code) => {
     initProjectsService({} as never, createInMemoryStorage());

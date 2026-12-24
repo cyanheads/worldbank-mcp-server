@@ -16,18 +16,38 @@ import { getWorldBankApiService } from '@/services/worldbank/worldbank-service.j
 export const worldbankGetIndicator = tool('worldbank_get_indicator', {
   title: 'Get World Bank Indicator',
   description:
-    'Fetch metadata for one World Bank indicator: name, description, unit, source dataset, source organization, and topics. Find IDs with worldbank_search_indicators.',
+    'Fetch metadata for one World Bank indicator (unit, aggregation method, periodicity, reference period, license, source, organization, topics; set include_methodology=true for methodology, limitations, and otherNotes). Find IDs with worldbank_search_indicators.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     indicator_id: z
       .string()
       .regex(INDICATOR_ID, INDICATOR_ID_MESSAGE)
       .describe('One indicator ID (NY.GDP.PCAP.CD); not "all" or a list.'),
+    include_methodology: z
+      .boolean()
+      .default(false)
+      .describe('Include methodology, limitations, and otherNotes (default false).'),
   }),
   output: z.object({
     id: z.string().describe('Indicator ID.'),
     name: z.string().describe('Indicator name.'),
-    unit: z.string().describe('Unit; empty when unspecified.'),
+    unit: z.string().describe('Unit; empty if unspecified.'),
+    aggregationMethod: z.string().nullable().describe('Aggregation method, or null.'),
+    periodicity: z.string().nullable().describe('Periodicity, or null.'),
+    referencePeriod: z.string().nullable().describe('Reference period, or null.'),
+    license: z.string().nullable().describe('License, or null.'),
+    methodology: z
+      .string()
+      .nullable()
+      .describe('Methodology; null unless include_methodology=true.'),
+    limitations: z
+      .string()
+      .nullable()
+      .describe('Limitations; null unless include_methodology=true.'),
+    otherNotes: z
+      .string()
+      .nullable()
+      .describe('Other notes; null unless include_methodology=true.'),
     sourceId: z.string().describe('Source dataset ID.'),
     sourceName: z.string().describe('Source dataset name.'),
     sourceNote: z.string().describe("The source's description of the indicator."),
@@ -43,6 +63,17 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
       )
       .describe('Thematic topics of the indicator.'),
   }),
+
+  enrichment: {
+    notice: z.string().optional().describe('Set when series metadata could not be read.'),
+  },
+
+  enrichmentTrailer: {
+    notice: {
+      render: (notice) =>
+        notice === undefined ? '' : `**Notice:** ${escapeMarkdownInline(notice)}`,
+    },
+  },
 
   errors: [
     {
@@ -72,7 +103,10 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('Fetching indicator', { indicatorId: input.indicator_id });
+    ctx.log.info('Fetching indicator', {
+      indicatorId: input.indicator_id,
+      includeMethodology: input.include_methodology,
+    });
     if (isAllSelector(input.indicator_id)) {
       throw ctx.fail(
         'multiple_indicators',
@@ -81,7 +115,13 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
       );
     }
     try {
-      return await getWorldBankApiService().getIndicator(input.indicator_id, ctx);
+      const { metadataNotice, ...detail } = await getWorldBankApiService().getIndicator(
+        input.indicator_id,
+        ctx,
+        { includeMethodology: input.include_methodology },
+      );
+      if (metadataNotice !== undefined) ctx.enrich.notice(metadataNotice);
+      return detail;
     } catch (err) {
       if (err instanceof McpError && err.data?.reason === 'indicator_not_found') {
         throw ctx.fail('indicator_not_found', err.message, {
@@ -103,6 +143,13 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
     const lines: string[] = [escapeMarkdownInline(result.name)];
     lines.push(`**ID:** ${escapeMarkdownInline(result.id)}`);
     if (result.unit) lines.push(`**Unit:** ${escapeMarkdownInline(result.unit)}`);
+    if (result.aggregationMethod !== null)
+      lines.push(`**Aggregation Method:** ${escapeMarkdownInline(result.aggregationMethod)}`);
+    if (result.periodicity !== null)
+      lines.push(`**Periodicity:** ${escapeMarkdownInline(result.periodicity)}`);
+    if (result.referencePeriod !== null)
+      lines.push(`**Reference Period:** ${escapeMarkdownInline(result.referencePeriod)}`);
+    if (result.license !== null) lines.push(`**License:** ${escapeMarkdownInline(result.license)}`);
     lines.push(
       `**Source:** ${escapeMarkdownInline(result.sourceName || result.sourceId || 'N/A')} (ID: ${escapeMarkdownInline(result.sourceId)})`,
     );
@@ -115,6 +162,15 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
     }
     if (result.sourceNote) {
       lines.push(`\n**Description:**\n${escapeMarkdownInline(result.sourceNote)}`);
+    }
+    if (result.methodology !== null) {
+      lines.push(`\n**Methodology:**\n${escapeMarkdownInline(result.methodology)}`);
+    }
+    if (result.limitations !== null) {
+      lines.push(`\n**Limitations:**\n${escapeMarkdownInline(result.limitations)}`);
+    }
+    if (result.otherNotes !== null) {
+      lines.push(`\n**Other Notes:**\n${escapeMarkdownInline(result.otherNotes)}`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

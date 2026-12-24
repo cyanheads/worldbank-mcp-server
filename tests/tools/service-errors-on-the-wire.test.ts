@@ -23,12 +23,14 @@ import { worldbankGetCountry } from '@/mcp-server/tools/definitions/worldbank-ge
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
 import { worldbankGetIndicator } from '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js';
 import { worldbankGetPoverty } from '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js';
+import { worldbankGetProjectDocuments } from '@/mcp-server/tools/definitions/worldbank-get-project-documents.tool.js';
 import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 import { worldbankListSources } from '@/mcp-server/tools/definitions/worldbank-list-sources.tool.js';
 import { worldbankListTopics } from '@/mcp-server/tools/definitions/worldbank-list-topics.tool.js';
 import { worldbankSearchIndicators } from '@/mcp-server/tools/definitions/worldbank-search-indicators.tool.js';
 import { worldbankSearchProjects } from '@/mcp-server/tools/definitions/worldbank-search-projects.tool.js';
 import { CALL_DEADLINE_MS, callDeadlineExceeded } from '@/services/call-deadline.js';
+import { initDocumentsService } from '@/services/documents/documents-service.js';
 import { initPipService } from '@/services/pip/pip-service.js';
 import { initProjectsService } from '@/services/projects/projects-service.js';
 import { initWorldBankApiService } from '@/services/worldbank/worldbank-service.js';
@@ -39,6 +41,7 @@ vi.mock('@/config/server-config.js', () => ({
     apiBaseUrl: 'https://api.worldbank.org/v2',
     pipBaseUrl: 'https://api.worldbank.org/pip/v1',
     projectsBaseUrl: 'https://search.worldbank.org/api/v3',
+    documentsBaseUrl: 'https://search.worldbank.org/api/v2',
     defaultPerPage: 50,
     catalogCacheTtlMs: 60_000,
   }),
@@ -124,6 +127,15 @@ function serveProjects(projects: () => Response) {
   });
 }
 
+/** Answer every Documents & Reports (WDS) API request with `documents`. */
+function serveDocuments(documents: () => Response) {
+  fetchMock.mockImplementation(async (input) => {
+    const url = String(input instanceof Request ? input.url : input);
+    if (url.startsWith('https://search.worldbank.org/api/v2/wds?')) return documents();
+    throw new Error(`unmocked fetch: ${url}`);
+  });
+}
+
 function notFoundResponse(body: string) {
   return new Response(body, { status: 404, headers: { 'content-type': 'application/json' } });
 }
@@ -145,6 +157,7 @@ describe('service errors on the wire', () => {
     vi.stubGlobal('fetch', fetchMock);
     initPipService({} as never, createInMemoryStorage());
     initProjectsService({} as never, createInMemoryStorage());
+    initDocumentsService({} as never, createInMemoryStorage());
   });
 
   afterEach(() => {
@@ -374,7 +387,7 @@ describe('service errors on the wire', () => {
   });
 
   it.each(['water#', '#water'])(
-    'rejects %s as invalid_query before any request, since the API answers # with unrelated rows',
+    'rejects %s containing # as invalid_query before any request',
     async (query) => {
       const { error, text } = failure(await runToolContract(worldbankSearchProjects, { query }));
 
@@ -385,8 +398,67 @@ describe('service errors on the wire', () => {
         retryable: false,
         recovery: { hint: expect.stringMatching(/#/) },
       });
-      expect(text).toContain('#');
       expect(text.trimEnd()).toMatch(/\(reason invalid_query · not retryable\)$/);
+    },
+  );
+
+  it.each(['?', '???', ':::', '^^^', '~~~', '? : ^ ~'])(
+    'rejects punctuation-only %s as invalid_query with a punctuation-specific recovery hint before any request',
+    async (query) => {
+      const expectedHint =
+        'Include at least one searchable word in query, or omit query to browse by other filters.';
+      const { error, text } = failure(await runToolContract(worldbankSearchProjects, { query }));
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data).toMatchObject({
+        reason: 'invalid_query',
+        retryable: false,
+        recovery: { hint: expectedHint },
+      });
+      expect(text).toContain(`Recovery: ${expectedHint}`);
+      expect(text).not.toMatch(/brackets|#/);
+      expect(text.trimEnd()).toMatch(/\(reason invalid_query · not retryable\)$/);
+    },
+  );
+
+  it.each([
+    ['“clean cooking”', '"clean cooking"'],
+    ['“solar wind”~5', '"solar wind"~5'],
+    ['“a” and “b”', '"a" and "b"'],
+    ['"27” solar"', '"27” solar"'],
+    ['27” monitor', '27” monitor'],
+    ['“a "b" c”', '“a "b" c”'],
+    ['“unmatched', '“unmatched'],
+  ])(
+    'sends balanced curly quotes straightened and preserves unpaired/mixed curly quotes (%s → %s)',
+    async (raw, expectedSent) => {
+      serveProjects(() =>
+        Response.json({
+          rows: 1,
+          os: '0',
+          page: '1',
+          total: '1',
+          projects: {
+            P100: {
+              id: 'P100',
+              project_name: 'Solar Mini-Grid',
+              status: 'Active',
+              countrycode: ['KE'],
+            },
+          },
+        }),
+      );
+      const result = await runToolContract(worldbankSearchProjects, { query: raw });
+
+      expect(result.isError).toBeFalsy();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const sent = new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams;
+      expect(sent.get('qterm')).toBe(expectedSent);
+      expect(result.structuredContent).toMatchObject({
+        appliedFilters: { query: expectedSent },
+        totalCount: 1,
+      });
     },
   );
 
@@ -786,4 +858,90 @@ describe('service errors on the wire', () => {
       expect(new URL(String(projects[0]?.[0])).searchParams.get('countrycode_exact')).toBe('BR');
     });
   });
+
+  // ─── worldbank_get_project_documents ──────────────────────────────────────
+
+  it.each([429, 500])(
+    'reports WDS HTTP %i as retryable upstream_unavailable with the retry recovery on both surfaces',
+    async (status) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        serveDocuments(() => new Response('{"error":"busy"}', { status }));
+        let settled = false;
+        const call = runToolContract(worldbankGetProjectDocuments, {
+          project_ids: ['P146330'],
+        }).finally(() => {
+          settled = true;
+        });
+        while (!settled) await vi.advanceTimersByTimeAsync(500);
+        const { error, text } = failure(await call);
+
+        expect(fetchMock).toHaveBeenCalledTimes(4);
+        expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(error.data).toMatchObject({
+          reason: 'upstream_unavailable',
+          status,
+          retryable: true,
+          recovery: { hint: expect.stringContaining('Retry the same request once') },
+        });
+        expect(text.trimEnd()).toMatch(/\(reason upstream_unavailable · retryable\)$/);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('reports WDS HTTP 200 HTML error page as retryable upstream_unavailable on both surfaces', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      serveDocuments(
+        () => new Response('<!DOCTYPE html><html><body>Busy</body></html>', { status: 200 }),
+      );
+      let settled = false;
+      const call = runToolContract(worldbankGetProjectDocuments, {
+        project_ids: ['P146330'],
+      }).finally(() => {
+        settled = true;
+      });
+      while (!settled) await vi.advanceTimersByTimeAsync(500);
+      const { error, text } = failure(await call);
+
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({
+        reason: 'upstream_unavailable',
+        retryable: true,
+        recovery: { hint: expect.stringContaining('Retry the same request once') },
+      });
+      expect(text.trimEnd()).toMatch(/\(reason upstream_unavailable · retryable\)$/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([400, 404])(
+    'reports WDS HTTP %i as not retryable with a non-retry recovery hint on both surfaces',
+    async (status) => {
+      serveDocuments(() => new Response('{"error":"bad request"}', { status }));
+      const { error, text } = failure(
+        await runToolContract(worldbankGetProjectDocuments, { project_ids: ['P146330'] }),
+      );
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({
+        reason: 'upstream_unavailable',
+        status,
+        retryable: false,
+        recovery: {
+          hint: 'Check project_ids and document_types values, or verify the World Bank Documents & Reports API endpoint.',
+        },
+      });
+      expect(text).toContain(
+        'Recovery: Check project_ids and document_types values, or verify the World Bank Documents & Reports API endpoint.',
+      );
+      expect(text).not.toContain('Retry the same request once');
+      expect(text.trimEnd()).toMatch(/\(reason upstream_unavailable · not retryable\)$/);
+    },
+  );
 });

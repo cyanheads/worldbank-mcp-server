@@ -297,7 +297,7 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
       .string()
       .optional()
       .describe(
-        'Explains an empty result, a page past the end, a reduced page size, gap-filled or aggregate rows, gap-filled estimates PIP failed to return, or economies fill_gaps false left out.',
+        'Explains an empty result, a page past the end, a reduced page size, gap-filled or aggregate rows, gap-filled estimates PIP failed to return, or requested economies with no rows.',
       ),
   },
 
@@ -506,11 +506,15 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
     }
     /** Each resolved three-character ID, mapped back to the two-character code sent for it. */
     const resolvedFrom = new Map<string, string>();
+    /** First caller spelling per queried code, so ISO2/ISO3 duplicates keep the caller's first token. */
+    const firstCallerSpelling = new Map<string, string>();
     const queried = codes.map((code, index) => {
       const entity = lookups[index];
-      if (!entity) return code;
-      resolvedFrom.set(entity.id.toUpperCase(), code);
-      return entity.id;
+      const next = entity ? entity.id : code;
+      const key = next.toUpperCase();
+      if (!firstCallerSpelling.has(key)) firstCallerSpelling.set(key, code);
+      if (entity) resolvedFrom.set(key, code);
+      return next;
     });
 
     const pageSize = resolvePerPage(
@@ -667,6 +671,12 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
       notices.push(
         `PIP publishes ${listCodes(result.modelOnly)} only as a gap-filled model estimate (estimationType "CMD estimation"), so fill_gaps false returns no rows for ${one ? 'it' : 'them'}; set fill_gaps to true to include ${one ? 'it' : 'them'}.`,
       );
+    }
+    const missing = (result.missingCountries ?? []).map(
+      (code) => firstCallerSpelling.get(code.toUpperCase()) ?? code,
+    );
+    if (missing.length > 0) {
+      notices.push(`No estimates returned for ${missing.join(', ')}.`);
     }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 

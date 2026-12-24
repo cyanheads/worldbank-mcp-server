@@ -335,9 +335,9 @@ describe('World Bank source and exhaustive pagination wire contracts', () => {
         expect(result.structuredContent).toMatchObject({
           totalCount: 1,
           totalPages: 1,
-          notice: expect.stringContaining('No non-null value selected for TEST_Province_a.'),
+          notice: expect.stringContaining('No observations returned for TEST_Province_a.'),
         });
-        expect(textOf(result)).toContain('No non-null value selected for TEST_Province_a.');
+        expect(textOf(result)).toContain('No observations returned for TEST_Province_a.');
       }
 
       const invalid = await runToolContract(worldbankGetData, {
@@ -385,5 +385,151 @@ describe('World Bank source and exhaustive pagination wire contracts', () => {
     expect(JSON.stringify(result.content)).toContain('reason upstream_timeout');
     expect(JSON.stringify(result)).not.toContain('source_not_found');
     expect(network).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves source_id=27 (GEP) with WLT isAggregate=true, obsStatus disclosure, and no archived warning on both surfaces', async () => {
+    const gepRoutes: Record<string, unknown> = {
+      '/v2/source/27': [
+        { page: 1, pages: 1, per_page: 50, total: 1 },
+        [{ id: '27', name: 'Global Economic Prospects' }],
+      ],
+      '/v2/source/27/indicator/NYGDPMKTPKDZ': [
+        { page: 1, pages: 1, per_page: 10000, total: 1 },
+        [
+          {
+            id: 'NYGDPMKTPKDZ',
+            name: 'GDP growth, constant (average 2010-19 prices and exchange rates)',
+            source: { id: '27', value: 'Global Economic Prospects' },
+            sourceNote: '',
+            topics: [],
+          },
+        ],
+      ],
+      '/v2/sources/27/concepts': {
+        page: 1,
+        pages: 1,
+        source: [
+          {
+            id: '27',
+            name: 'Global Economic Prospects',
+            concept: [
+              { id: 'Country', value: 'Country' },
+              { id: 'Series', value: 'Series' },
+              { id: 'Time', value: 'Time' },
+            ],
+          },
+        ],
+      },
+      '/v2/sources/27/country': {
+        page: 1,
+        pages: 1,
+        source: [
+          {
+            concept: [
+              {
+                variable: [
+                  { id: 'USA', value: 'United States' },
+                  { id: 'WLT', value: 'World (WBG members)' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      '/v2/sources/27/time': {
+        page: 1,
+        pages: 1,
+        source: [
+          {
+            concept: [
+              {
+                variable: [
+                  { id: '2025', value: '2025' },
+                  { id: '2026', value: '2026' },
+                  { id: '2027', value: '2027' },
+                  { id: '2028', value: '2028' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      '/v2/country': [
+        { page: 1, pages: 1, per_page: 10000, total: 1 },
+        [
+          {
+            id: 'USA',
+            iso2Code: 'US',
+            name: 'United States',
+            region: { id: 'NAC', value: 'North America' },
+            incomeLevel: { id: 'HIC', value: 'High income' },
+            lendingType: { id: 'LNX', value: 'Not classified' },
+          },
+        ],
+      ],
+      '/v2/sources/27/country/USA%3BWLT/series/NYGDPMKTPKDZ': {
+        page: 1,
+        pages: 1,
+        per_page: 50,
+        total: 4,
+        lastupdated: '2026-06-11',
+        source: {
+          id: '27',
+          name: 'Global Economic Prospects',
+          data: [
+            {
+              variable: [
+                { concept: 'Country', id: 'USA', value: 'United States' },
+                { concept: 'Series', id: 'NYGDPMKTPKDZ', value: 'GDP growth, constant' },
+                { concept: 'Time', id: '2027', value: '2027' },
+              ],
+              value: 2.1,
+            },
+            {
+              variable: [
+                { concept: 'Country', id: 'WLT', value: 'World (WBG members)' },
+                { concept: 'Series', id: 'NYGDPMKTPKDZ', value: 'GDP growth, constant' },
+                { concept: 'Time', id: '2028', value: '2028' },
+              ],
+              value: 2.8,
+            },
+          ],
+        },
+      },
+    };
+    network.mockImplementation(async (url) => {
+      const { pathname } = new URL(String(url));
+      if (!(pathname in gepRoutes)) throw new Error(`Unrouted upstream request: ${url}`);
+      return Response.json(gepRoutes[pathname]);
+    });
+
+    const result = await runToolContract(worldbankGetData, {
+      indicator_id: 'NYGDPMKTPKDZ',
+      countries: 'USA;WLT',
+      source_id: '27',
+      date_range: '2025:2028',
+    });
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      data: Array<{ countryCode: string; isAggregate: boolean; obsStatus: string }>;
+      sourceScoped: { note: string };
+    };
+    expect(structured.data.find((r) => r.countryCode === 'WLT')).toMatchObject({
+      isAggregate: true,
+      obsStatus: '',
+    });
+    expect(structured.data.find((r) => r.countryCode === 'US')).toMatchObject({
+      isAggregate: false,
+      obsStatus: '',
+    });
+    expect(structured.sourceScoped.note).toMatch(/no observation status/i);
+    expect(structured.sourceScoped.note).toMatch(/omit source_id/i);
+    expect(structured.sourceScoped.note).not.toContain('archived or superseded');
+
+    const text = result.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+    expect(text).toContain('World (WBG members) (WLT) [Aggregate]');
+    expect(text).toMatch(/no observation status/i);
+    expect(text).toMatch(/omit source_id/i);
+    expect(text).not.toContain('archived or superseded');
   });
 });

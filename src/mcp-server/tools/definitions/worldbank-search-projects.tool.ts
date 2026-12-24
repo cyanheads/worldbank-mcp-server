@@ -66,8 +66,179 @@ const PROJECT_REGIONS = [
 const FINANCING_WINDOWS = ['IBRD', 'IDA', 'Grants', 'Other'] as const;
 
 const ES_RISK_RATINGS = ['H', 'S', 'M', 'L'] as const;
-const PROJECT_ID = /^P[0-9]{6}$/;
+// Linear-time pattern (no adjacent `\s*` quantifiers) accepting blank or optional-padded P######.
+const PROJECT_ID = /^\s*(?:[Pp][0-9]{6}\s*)?$/;
 const CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Straighten curly double quotes (`“`, `”`) only when they form balanced pairs
+ * outside straight quotes (`"..."`). Single-pass O(n) scan so worst-case inputs
+ * cannot backtrack, and unpaired/mixed curly quotes (such as `"27” solar"`,
+ * `27” monitor`, `“a "b" c”`, or `“unmatched`) stay untouched rather than
+ * introducing an odd straight-quote count upstream.
+ */
+function straightenBalancedCurlyQuotes(raw: string): string {
+  if (!raw.includes('\u201c') && !raw.includes('\u201d')) return raw;
+
+  const chars: string[] = new Array(raw.length);
+  let inStraight = false;
+  let openCurlyIndex = -1;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i] as string;
+    chars[i] = ch;
+
+    if (inStraight) {
+      if (ch === '\\' && i + 1 < raw.length) {
+        i++;
+        chars[i] = raw[i] as string;
+      } else if (ch === '"') {
+        inStraight = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      openCurlyIndex = -1;
+      inStraight = true;
+    } else if (ch === '\u201c') {
+      openCurlyIndex = i;
+    } else if (ch === '\u201d' && openCurlyIndex !== -1) {
+      chars[openCurlyIndex] = '"';
+      chars[i] = '"';
+      openCurlyIndex = -1;
+    }
+  }
+
+  return chars.join('');
+}
+
+/**
+ * Normalize caller query text before sending it to the Projects API:
+ * 1. Straighten balanced curly double-quote pairs outside straight quotes and
+ *    curly apostrophes everywhere first so `“solar wind”~5` retains its phrase
+ *    proximity operator without breaking queries such as `"27” solar"`.
+ * 2. Replace `?`, `:`, `^`, and any `~` not directly after `"` with a space
+ *    (never backslash-escape: `solar\:wind` answers HTTP 400), then collapse
+ *    whitespace and trim.
+ */
+function normalizeQuery(raw: string): string {
+  return straightenBalancedCurlyQuotes(raw)
+    .replaceAll('\u2018', "'")
+    .replaceAll('\u2019', "'")
+    .replace(/[?:^]|(?<!")~/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Advance past a double-quoted span starting at `start`, honoring backslash escapes. */
+function skipQuoted(query: string, start: number): number {
+  let i = start + 1;
+  while (i < query.length) {
+    if (query[i] === '\\' && i + 1 < query.length) {
+      i += 2;
+      continue;
+    }
+    if (query[i] === '"') return i + 1;
+    i++;
+  }
+  return i;
+}
+
+/**
+ * True when a normalized query consists solely of excluded clauses (`NOT ...`
+ * or `-...`, including parenthesized or quoted exclusions) with no positive
+ * term. Single-pass linear scanner so worst-case inputs cannot backtrack.
+ */
+function isExclusionOnlyQuery(query: string): boolean {
+  const len = query.length;
+  let i = 0;
+  let sawExclusion = false;
+  let negateNext = false;
+  let negDepth = 0;
+  const negStack: boolean[] = [];
+
+  while (i < len) {
+    const ch = query[i] as string;
+    if (ch <= ' ') {
+      i++;
+      continue;
+    }
+
+    if (negDepth > 0) {
+      if (ch === '"') {
+        i = skipQuoted(query, i);
+      } else if (ch === '(') {
+        negStack.push(false);
+        i++;
+      } else if (ch === ')') {
+        if (negStack.pop()) negDepth--;
+        i++;
+      } else {
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '(') {
+      negStack.push(negateNext);
+      if (negateNext) {
+        negDepth++;
+        sawExclusion = true;
+      }
+      negateNext = false;
+      i++;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (negStack.pop()) negDepth--;
+      negateNext = false;
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      i = skipQuoted(query, i);
+      // Consume any attached proximity suffix such as `~5`.
+      while (i < len) {
+        const next = query[i] as string;
+        if (next <= ' ' || next === '(' || next === ')') break;
+        i++;
+      }
+      if (!negateNext) return false;
+      sawExclusion = true;
+      negateNext = false;
+      continue;
+    }
+
+    if (ch === '-' && i + 1 < len && (query[i + 1] as string) > ' ') {
+      negateNext = true;
+      i++;
+      continue;
+    }
+
+    const start = i;
+    while (i < len) {
+      const next = query[i] as string;
+      if (next <= ' ' || next === '(' || next === ')' || next === '"') break;
+      i++;
+    }
+    const token = query.slice(start, i);
+    if (token === 'NOT') {
+      negateNext = true;
+    } else if (token === 'AND' || token === 'OR') {
+      negateNext = false;
+    } else if (negateNext) {
+      sawExclusion = true;
+      negateNext = false;
+    } else {
+      return false;
+    }
+  }
+
+  return sawExclusion;
+}
 
 const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
@@ -96,7 +267,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       .string()
       .optional()
       .describe(
-        'Free text matched against project names, abstracts, and objectives; every word must appear. A quoted phrase and AND or OR between words parse; brackets, braces, an unmatched double quote, a slash between words, a trailing backslash, an AND or OR at either end, a trailing NOT, and # are rejected. Omit to browse by filter alone.',
+        'Free text matched against project names, abstracts, and objectives; every word must appear. Matching is diacritic-sensitive. A quoted phrase and AND or OR between words parse; brackets, braces, an unmatched double quote, a slash between words, a trailing backslash, an AND or OR at either end, a trailing NOT, and # are rejected. Omit to browse by filter alone.',
       ),
     countries: z
       .union([
@@ -113,7 +284,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       .array(z.enum(PROJECT_STATUSES))
       .optional()
       .describe(
-        'Lifecycle stages, combined as OR: Active (under implementation), Pipeline (approved, not yet effective), Closed (finished disbursing), Dropped (abandoned before approval). Omitted, results are mostly closed operations.',
+        'Lifecycle stages, combined as OR: Active (under implementation), Pipeline (in preparation, not yet approved by the Board), Closed (finished disbursing), Dropped (cancelled or abandoned, usually before approval). Omitted, results are mostly closed operations.',
       ),
     sector: z
       .array(z.string())
@@ -141,14 +312,13 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       ),
     es_risk_rating: z
       .array(z.enum(ES_RISK_RATINGS))
-      .min(1)
       .optional()
       .describe(
         'Overall environmental and social risk. H High, S Substantial, M Moderate, L Low. Values combine as OR.',
       ),
     parent_project_id: z
       .string()
-      .regex(PROJECT_ID, 'Use an uppercase project ID such as P176758.')
+      .regex(PROJECT_ID, 'Use a project ID of P followed by 6 digits, such as P176758.')
       .optional()
       .describe('Find projects linked to this parent ID, such as additional financing.'),
     approved_from: z
@@ -216,8 +386,12 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
               .string()
               .nullable()
               .describe(
-                "Board approval date, YYYY-MM-DD; a future date is a pipeline project's scheduled one.",
+                'Board approval date, YYYY-MM-DD; on a Pipeline project it is the scheduled date, past or future.',
               ),
+            effectiveDate: z
+              .string()
+              .nullable()
+              .describe('Loan effectiveness date, YYYY-MM-DD; null where none is published.'),
             closingDate: z
               .string()
               .nullable()
@@ -227,7 +401,9 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
             projectCost: z
               .number()
               .nullable()
-              .describe('Reported project cost in USD, including Bank and non-Bank funding.'),
+              .describe(
+                'Reported project cost in USD; null where no cost is published. May be below totalCommitment.',
+              ),
             totalCommitment: z
               .number()
               .nullable()
@@ -262,6 +438,31 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
               .nullable()
               .describe('Published risk code used by es_risk_rating.'),
             parentProjectId: z.string().nullable().describe('Parent project ID as published.'),
+            ratings: z
+              .object({
+                implementationProgress: z
+                  .array(z.string())
+                  .describe('Overall implementation progress (IP) ratings, deduplicated.'),
+                developmentObjective: z
+                  .array(z.string())
+                  .describe(
+                    'Progress toward the development objective (PDO) ratings, deduplicated.',
+                  ),
+                ratedOn: z.string().nullable().describe('ISR rating date, YYYY-MM-DD.'),
+              })
+              .nullable()
+              .describe(
+                'World Bank supervision ratings from the latest ISR; null when neither IP nor PDO is published.',
+              ),
+            evaluation: z
+              .object({
+                outcome: z.string().nullable().describe('IEG outcome rating.'),
+                evaluatedOn: z.string().nullable().describe('IEG evaluation date, YYYY-MM-DD.'),
+              })
+              .nullable()
+              .describe(
+                'Independent Evaluation Group (IEG) closing evaluation, latest by date; null when none is published.',
+              ),
             majorSectors: z
               .array(z.string())
               .describe(
@@ -475,7 +676,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       reason: 'invalid_query',
       severity: 'notice',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'query has syntax the Projects API cannot parse, or contains #.',
+      when: 'query has syntax the Projects API cannot parse, contains #, or leaves no searchable terms.',
       recovery:
         'Remove from query any brackets or braces, an unmatched double quote, a slash between words, a trailing backslash, a #, an AND or OR at either end, and a trailing NOT, then search again. Plain words, a balanced quoted phrase, and AND or OR between words all parse.',
     },
@@ -518,9 +719,11 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     const sectors = normalizeSectorNames(input.sector ?? []);
     const themes = normalizeThemeNames(input.theme ?? []);
     const financialTypes = input.financial_type ?? [];
-    const esRiskRatings = input.es_risk_rating;
-    const parentProjectId = input.parent_project_id;
-    const query = input.query?.trim() ? input.query.trim() : undefined;
+    const esRiskRatings = input.es_risk_rating ?? [];
+    const trimmedParentId = input.parent_project_id?.trim();
+    const parentProjectId = trimmedParentId ? trimmedParentId.toUpperCase() : undefined;
+    const rawQuery = input.query?.trim();
+    const query = rawQuery ? normalizeQuery(rawQuery) : undefined;
     const approvedFrom = input.approved_from || undefined;
     const approvedTo = input.approved_to || undefined;
 
@@ -568,6 +771,23 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
         'reversed_date_range',
         `approved_from "${approvedFrom}" is after approved_to "${approvedTo}", so no project can match the window.`,
         { approvedFrom, approvedTo },
+      );
+    }
+    /**
+     * An originally non-blank query that collapses to empty after stripping
+     * operator punctuation (`?`, `:`, `^`, `~`) must fail rather than browse
+     * unfiltered; only an originally blank query reads as unset.
+     */
+    if (rawQuery && !query) {
+      throw ctx.fail(
+        'invalid_query',
+        `query "${rawQuery}" contains only punctuation that the World Bank Projects API cannot search on as text.`,
+        {
+          retryable: false,
+          recovery: {
+            hint: 'Include at least one searchable word in query, or omit query to browse by other filters.',
+          },
+        },
       );
     }
     /**
@@ -679,7 +899,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
           ...(sectors.length > 0 && { sectors }),
           ...(themes.length > 0 && { themes }),
           financialTypes: [...financialTypes],
-          ...(esRiskRatings !== undefined && { esRiskRatings }),
+          ...(esRiskRatings.length > 0 && { esRiskRatings }),
           ...(parentProjectId !== undefined && { parentProjectId }),
           ...(approvedFrom !== undefined && { approvedFrom }),
           ...(approvedTo !== undefined && { approvedTo }),
@@ -721,7 +941,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
         ...(sectors.length > 0 && { sector: sectors }),
         ...(themes.length > 0 && { theme: themes }),
         ...(financialTypes.length > 0 && { financialType: financialTypes.join(',') }),
-        ...(esRiskRatings !== undefined && { esRiskRating: esRiskRatings.join(',') }),
+        ...(esRiskRatings.length > 0 && { esRiskRating: esRiskRatings.join(',') }),
         ...(parentProjectId !== undefined && { parentProjectId }),
         ...(approvedFrom !== undefined && { approvedFrom }),
         ...(approvedTo !== undefined && { approvedTo }),
@@ -748,6 +968,11 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
               ' The theme filter matches the names rows list in themes[].name exactly, case included, in bare and FY17 - spellings, and the two taxonomies spell some themes differently. Check each name against themes[].name on a search without the filter and with include_themes, or remove the theme filter and retry.',
             ]
           : []),
+        ...(query !== undefined && isExclusionOnlyQuery(query)
+          ? [
+              ' The query only excludes terms (NOT / -), which matches no projects on its own — include at least one positive term, or drop query and filter by other fields.',
+            ]
+          : []),
       ].join('');
       /**
        * An exact-match filter that matches nothing is a plain zero-hit upstream,
@@ -764,7 +989,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
         ...(sectors.length > 0 ? ['sector'] : []),
         ...(themes.length > 0 ? ['theme'] : []),
         ...(financialTypes.length > 0 ? ['financial_type'] : []),
-        ...(esRiskRatings === undefined ? [] : ['es_risk_rating']),
+        ...(esRiskRatings.length > 0 ? ['es_risk_rating'] : []),
         ...(parentProjectId === undefined ? [] : ['parent_project_id']),
         ...(approvedFrom === undefined ? [] : ['approved_from']),
         ...(approvedTo === undefined ? [] : ['approved_to']),
@@ -847,6 +1072,16 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     const theme = (entry: NonNullable<(typeof result.projects)[number]['themes']>[number]) =>
       `${escapeMarkdownInline(entry.name)} (${escapeMarkdownInline(entry.code)} · parent ${entry.parent === null ? 'null' : escapeMarkdownInline(entry.parent)} · ${entry.percent === null ? 'percent null' : `${entry.percent}%`})`;
 
+    const formatRatings = (ratings: (typeof result.projects)[number]['ratings']) =>
+      ratings === null
+        ? 'null'
+        : `implementationProgress ${ratings.implementationProgress.map(escapeMarkdownInline).join(', ') || 'none'} · developmentObjective ${ratings.developmentObjective.map(escapeMarkdownInline).join(', ') || 'none'} · ratedOn ${escapeMarkdownInline(ratings.ratedOn ?? 'null')}`;
+
+    const formatEvaluation = (evaluation: (typeof result.projects)[number]['evaluation']) =>
+      evaluation === null
+        ? 'null'
+        : `outcome ${escapeMarkdownInline(evaluation.outcome ?? 'null')} · evaluatedOn ${escapeMarkdownInline(evaluation.evaluatedOn ?? 'null')}`;
+
     /**
      * A row with no objective or abstract gets no line for it, nor a row whose
      * themes were not requested: format() sees only the rows, and the
@@ -861,10 +1096,12 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       lines.push(
         `- **status:** ${escapeMarkdownInline(project.status || 'unknown')} | **countryName:** ${escapeMarkdownInline(project.countryName)} | **countryCodes:** ${project.countryCodes.map(escapeMarkdownInline).join(', ') || 'none'} | **regionName:** ${escapeMarkdownInline(project.regionName)}`,
         `- **borrower:** ${escapeMarkdownInline(project.borrower ?? 'null')} | **implementingAgency:** ${escapeMarkdownInline(project.implementingAgency ?? 'null')}`,
-        `- **boardApprovalDate:** ${escapeMarkdownInline(String(project.boardApprovalDate))} | **closingDate:** ${escapeMarkdownInline(String(project.closingDate))}`,
+        `- **boardApprovalDate:** ${escapeMarkdownInline(String(project.boardApprovalDate))} | **effectiveDate:** ${escapeMarkdownInline(String(project.effectiveDate))} | **closingDate:** ${escapeMarkdownInline(String(project.closingDate))}`,
         `- **projectCost:** ${amount(project.projectCost)}${project.projectCost === null ? '' : ' USD'}`,
         `- **totalCommitment:** ${amount(project.totalCommitment)}${project.totalCommitment === null ? '' : ' USD'}${breakdown(project)} | **financialTypes:** ${project.financialTypes.map(escapeMarkdownInline).join(', ') || 'none'}`,
         `- **esRiskRating:** ${escapeMarkdownInline(project.esRiskRating ?? 'null')} | **parentProjectId:** ${escapeMarkdownInline(project.parentProjectId ?? 'null')}`,
+        `- **ratings:** ${formatRatings(project.ratings)}`,
+        `- **evaluation:** ${formatEvaluation(project.evaluation)}`,
         // Major-sector names carry commas too (Agriculture, Fishing and Forestry).
         `- **majorSectors:** ${project.majorSectors.map(escapeMarkdownInline).join('; ') || 'none'}`,
         `- **sectors:** ${project.sectors.map(sector).join('; ') || 'none'}`,

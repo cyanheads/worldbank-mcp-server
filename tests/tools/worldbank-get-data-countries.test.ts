@@ -17,6 +17,13 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
 import {
+  COUNTRY_NAME_ALIASES,
+  compactCountryName,
+  foldText,
+  lookupCountryAlias,
+} from '@/services/worldbank/country-aliases.js';
+import { splitCountryCodes } from '@/services/worldbank/identifiers.js';
+import {
   getWorldBankApiService,
   initWorldBankApiService,
 } from '@/services/worldbank/worldbank-service.js';
@@ -55,6 +62,23 @@ const ENTITIES = [
   entity('ZAF', 'ZA', 'South Africa'),
   entity('LSO', 'LS', 'Lesotho'),
   entity('SDN', 'SD', 'Sudan'),
+  entity('USA', 'US', 'United States'),
+  entity('IND', 'IN', 'India'),
+  entity('XKX', 'XK', 'Kosovo'),
+  entity('NRU', 'NR', 'Nauru'),
+  entity('GIB', 'GI', 'Gibraltar'),
+  entity('VGB', 'VG', 'British Virgin Islands'),
+  entity('VNM', 'VN', 'Viet Nam'),
+  entity('KOR', 'KR', 'Korea, Rep.'),
+  entity('PRK', 'KP', "Korea, Dem. People's Rep."),
+  entity('COD', 'CD', 'Congo, Dem. Rep.'),
+  entity('COG', 'CG', 'Congo, Rep.'),
+  entity('GBR', 'GB', 'United Kingdom'),
+  entity('TUR', 'TR', 'Turkiye'),
+  entity('CIV', 'CI', "Cote d'Ivoire"),
+  entity('EGY', 'EG', 'Egypt, Arab Rep.'),
+  entity('HKG', 'HK', 'Hong Kong SAR, China'),
+  entity('CHN', 'CN', 'China'),
   entity('HIC', 'XD', 'High income', true),
   entity('LIC', 'XM', 'Low income', true),
   entity('INX', 'XY', 'Not classified', true),
@@ -113,14 +137,20 @@ function countrySegments(): string[] {
  * firewall's HTTP 403 page, as the live API answers it.
  */
 function serve(options: {
-  data: (codes: string[], indicatorId: string) => unknown;
+  data: (codes: string[], indicatorId: string, url: URL) => unknown;
   catalog?: (indicatorId: string) => unknown;
   listing?: () => Response;
+  sourceCountries?: (sourceId: string) => Response | unknown;
 }) {
   fetchMock.mockImplementation(async (input) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     if (url.pathname === '/v2/country') {
       return options.listing?.() ?? Response.json(LISTING);
+    }
+    const sourceCountryPath = /^\/v2\/sources\/([^/]+)\/country$/.exec(url.pathname);
+    if (sourceCountryPath?.[1] && options.sourceCountries) {
+      const response = options.sourceCountries(decodeURIComponent(sourceCountryPath[1]));
+      return response instanceof Response ? response : Response.json(response);
     }
     const dataPath = /^\/v2\/country\/([^/]+)\/indicator\/([^/]+)$/.exec(url.pathname);
     if (dataPath?.[1] && dataPath[2]) {
@@ -131,7 +161,7 @@ function serve(options: {
           headers: { 'content-type': 'text/html' },
         });
       }
-      return Response.json(options.data(segment.split(';'), decodeURIComponent(dataPath[2])));
+      return Response.json(options.data(segment.split(';'), decodeURIComponent(dataPath[2]), url));
     }
     const catalogPath = /^\/v2\/indicator\/([^/]+)$/.exec(url.pathname);
     if (catalogPath?.[1]) {
@@ -185,13 +215,21 @@ function failure(result: Awaited<ReturnType<typeof runToolContract>>) {
 function call(args: {
   countries: unknown;
   indicator_id?: string;
+  date_range?: string;
+  mrv?: number;
   mrnev?: number;
+  noScope?: boolean;
   page?: number;
   per_page?: number;
 }) {
+  const { noScope, ...rest } = args;
+  const defaultScope =
+    !noScope && rest.mrnev === undefined && rest.date_range === undefined && rest.mrv === undefined
+      ? { mrv: 1 }
+      : {};
   return runToolContract(
     worldbankGetData,
-    { indicator_id: 'SP.POP.TOTL', ...(args.mrnev === undefined && { mrv: 1 }), ...args } as never,
+    { indicator_id: 'SP.POP.TOTL', ...defaultScope, ...rest } as never,
     { context: { errors: worldbankGetData.errors } },
   );
 }
@@ -284,7 +322,8 @@ describe('worldbank_get_data country handling, end to end', () => {
       expect(result.isError).toBeFalsy();
       const structured = result.structuredContent as { notice?: string; data: unknown[] };
       expect(structured).toMatchObject({ totalCount: 2, totalPages: 2 });
-      expect(structured.notice).toContain('No non-null value selected for WLD, ZA.');
+      expect(structured.notice).toContain('No observations returned for ZA.');
+      expect(structured.notice).toContain('No non-null value selected for WLD.');
       expect(textOf(result)).toContain(structured.notice);
       if (pageNumber === 3) {
         expect(structured.data).toEqual([]);
@@ -312,9 +351,9 @@ describe('worldbank_get_data country handling, end to end', () => {
       expect(result.structuredContent).toMatchObject({ data: [], totalCount: 1 });
       const expected = indexFails ? 'BRA' : 'ZA, BRA';
       expect(result.structuredContent).toMatchObject({
-        notice: expect.stringContaining(`No non-null value selected for ${expected}.`),
+        notice: expect.stringContaining(`No observations returned for ${expected}.`),
       });
-      expect(textOf(result)).toContain(`No non-null value selected for ${expected}.`);
+      expect(textOf(result)).toContain(`No observations returned for ${expected}.`);
       if (indexFails) {
         expect(result.structuredContent).toMatchObject({
           notice: expect.stringContaining('Could not check ke, ZA against the selected values'),
@@ -329,7 +368,7 @@ describe('worldbank_get_data country handling, end to end', () => {
     serve({ data: () => page([row('XD', '', 'High income')]) });
     const result = await call({ countries: 'HIC;ZA', mrnev: 1, page: 2 });
     const notice = (result.structuredContent as { notice: string }).notice;
-    expect(notice).toContain('No non-null value selected for ZA.');
+    expect(notice).toContain('No observations returned for ZA.');
     expect(textOf(result)).toContain(notice);
     expect(urls().filter((url) => new URL(url).pathname === '/v2/country')).toHaveLength(1);
   });
@@ -358,9 +397,13 @@ describe('worldbank_get_data country handling, end to end', () => {
     expect(result.structuredContent).toMatchObject({
       data: [],
       totalCount: 0,
-      notice: expect.stringContaining('No non-null value selected for ke, ZA.'),
+      notice: expect.stringContaining('No observations returned for ZA.'),
     });
-    expect(textOf(result)).toContain('No non-null value selected for ke, ZA.');
+    expect((result.structuredContent as { notice: string }).notice).toContain(
+      'No non-null value selected for ke.',
+    );
+    expect(textOf(result)).toContain('No observations returned for ZA.');
+    expect(textOf(result)).toContain('No non-null value selected for ke.');
     expect(urls().some((url) => new URL(url).pathname === '/v2/country')).toBe(false);
   });
 
@@ -634,5 +677,616 @@ describe('worldbank_get_data country handling, end to end', () => {
     expect(countrySegments()).toEqual(['ZA;LSO']);
     expect(error.data).toMatchObject({ countryCodes: 'ZA;LS', countries: ['ZA', 'LS'] });
     expect(text).not.toContain('LSO');
+  });
+
+  // ─── Country name resolution (#106) ───────────────────────────────────────
+
+  it.each([
+    ['Vietnam', 'VNM', '"Vietnam" resolved as VNM'],
+    ['viet nam', 'VNM', '"viet nam" resolved as VNM'],
+    ['USA,Vietnam', 'USA;VNM', '"Vietnam" resolved as VNM'],
+    ['Korea, Rep.', 'KOR', '"Korea, Rep." resolved as KOR'],
+    [['Congo, Dem. Rep.'], 'COD', '"Congo, Dem. Rep." resolved as COD'],
+    ['South Korea', 'KOR', '"South Korea" resolved as KOR'],
+    ['UK', 'GBR', '"UK" resolved as GBR'],
+    ['Türkiye', 'TUR', '"Türkiye" resolved as TUR'],
+    ["Côte d'Ivoire", 'CIV', '"Côte d\'Ivoire" resolved as CIV'],
+    ['USA, Korea, Rep., Vietnam', 'USA;KOR;VNM', '"Korea, Rep." resolved as KOR'],
+  ] as const)(
+    'resolves %j to %s with a response notice on both surfaces',
+    async (countries, expectedSegment, expectedNotice) => {
+      serve({ data: servesKnownCodes });
+      const result = await call({ countries });
+
+      expect(result.isError).toBeFalsy();
+      expect(countrySegments()).toEqual([expectedSegment]);
+      const structured = result.structuredContent as { notice?: string };
+      expect(structured.notice).toContain(expectedNotice);
+      expect(textOf(result)).toContain(expectedNotice);
+    },
+  );
+
+  it.each([
+    [
+      'Congo',
+      [
+        { id: 'COD', name: 'Congo, Dem. Rep.' },
+        { id: 'COG', name: 'Congo, Rep.' },
+      ],
+    ],
+    [
+      'Korea',
+      [
+        { id: 'KOR', name: 'Korea, Rep.' },
+        { id: 'PRK', name: "Korea, Dem. People's Rep." },
+      ],
+    ],
+  ])('rejects ambiguous name %j with country_not_found and candidates', async (name, expected) => {
+    serve({ data: servesKnownCodes });
+    const { error, text } = failure(await call({ countries: name }));
+
+    expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+    expect(error.data).toMatchObject({
+      reason: 'country_not_found',
+      countryCodes: name,
+      candidates: expected,
+    });
+    for (const candidate of expected) {
+      expect(text).toContain(candidate.id);
+      expect(text).toContain(candidate.name);
+    }
+  });
+
+  it.each(['Sub-Saharan Africa', 'Taiwan'])(
+    'never auto-resolves aggregate or unlisted name %j',
+    async (name) => {
+      serve({ data: servesKnownCodes });
+      const { error } = failure(await call({ countries: name }));
+
+      expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+      expect(error.data).toMatchObject({ reason: 'country_not_found', countryCodes: name });
+    },
+  );
+
+  it('preserves all 14 official comma-containing names while still splitting distinct economies', () => {
+    const officialCommaNames = [
+      'Bahamas, The',
+      'Congo, Dem. Rep.',
+      'Congo, Rep.',
+      'Egypt, Arab Rep.',
+      'Micronesia, Fed. Sts.',
+      'Gambia, The',
+      'Hong Kong SAR, China',
+      'Iran, Islamic Rep.',
+      'Korea, Rep.',
+      'Macao SAR, China',
+      "Korea, Dem. People's Rep.",
+      'Somalia, Fed. Rep.',
+      'Venezuela, RB',
+      'Yemen, Rep.',
+    ];
+    for (const name of officialCommaNames) {
+      expect(splitCountryCodes(name), name).toEqual([name]);
+      expect(splitCountryCodes([name]), `[${name}]`).toEqual([name]);
+      expect(splitCountryCodes(`USA;${name}|VNM`), `delimited ${name}`).toEqual([
+        'USA',
+        name,
+        'VNM',
+      ]);
+      expect(splitCountryCodes(`USA, ${name}, Vietnam`), `comma-list ${name}`).toEqual([
+        'USA',
+        name,
+        'Vietnam',
+      ]);
+    }
+    expect(splitCountryCodes('Hong Kong, China')).toEqual(['Hong Kong', 'China']);
+    expect(splitCountryCodes('USA,BRA')).toEqual(['USA', 'BRA']);
+    expect(splitCountryCodes(['Bra|ke', 'WLD;ZA'])).toEqual(['Bra', 'ke', 'WLD', 'ZA']);
+  });
+
+  it('covers every verified everyday alias and excludes Taiwan, Congo, and Korea', () => {
+    const expectedAliases: Array<[string, string]> = [
+      ['South Korea', 'KOR'],
+      ['North Korea', 'PRK'],
+      ['Russia', 'RUS'],
+      ['Turkey', 'TUR'],
+      ['Iran', 'IRN'],
+      ['Egypt', 'EGY'],
+      ['Czech Republic', 'CZE'],
+      ['Laos', 'LAO'],
+      ['Syria', 'SYR'],
+      ['Venezuela', 'VEN'],
+      ['Ivory Coast', 'CIV'],
+      ['Burma', 'MMR'],
+      ['UK', 'GBR'],
+      ['DRC', 'COD'],
+      ['DR Congo', 'COD'],
+      ['Slovakia', 'SVK'],
+      ['Kyrgyzstan', 'KGZ'],
+      ['Brunei', 'BRN'],
+      ['Bahamas', 'BHS'],
+      ['Gambia', 'GMB'],
+      ['Yemen', 'YEM'],
+      ['Micronesia', 'FSM'],
+      ['Hong Kong', 'HKG'],
+      ['Macau', 'MAC'],
+      ['Macao', 'MAC'],
+      ['Palestine', 'PSE'],
+      ['Swaziland', 'SWZ'],
+      ['Cape Verde', 'CPV'],
+      ['East Timor', 'TLS'],
+      ['Macedonia', 'MKD'],
+      ['Somalia', 'SOM'],
+    ];
+    expect(COUNTRY_NAME_ALIASES.size).toBe(expectedAliases.length);
+    for (const [alias, code] of expectedAliases) {
+      expect(lookupCountryAlias(alias), alias).toBe(code);
+    }
+    for (const excluded of ['Taiwan', 'Congo', 'Korea']) {
+      expect(lookupCountryAlias(excluded), excluded).toBeUndefined();
+    }
+  });
+
+  it('keeps foldText, compactCountryName, and splitCountryCodes linear across worst-case inputs', () => {
+    const measureCpuMs = (fn: () => void) => {
+      const start = process.cpuUsage();
+      fn();
+      const delta = process.cpuUsage(start);
+      return (delta.user + delta.system) / 1000;
+    };
+    for (const shape of [
+      (n: number) => `${'§1 x'.repeat(n)}\ny`,
+      (n: number) => '  \r\n'.repeat(n),
+      (n: number) => 'Korea, '.repeat(n),
+    ]) {
+      const input = shape(20_000);
+      const ms = measureCpuMs(() => {
+        foldText(input);
+        compactCountryName(input);
+        splitCountryCodes(input);
+      });
+      expect(ms).toBeLessThan(500);
+    }
+  });
+
+  it('resolves country names and preserves explicit source entity IDs on source_id queries', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === '/v2/country') return Response.json(LISTING);
+      if (url.pathname === '/v2/source/50') {
+        return Response.json([
+          { page: 1, pages: 1, per_page: 50, total: 1 },
+          [{ id: '50', name: 'Subnational Population' }],
+        ]);
+      }
+      if (url.pathname === '/v2/source/50/indicator/SP.POP.TOTL') {
+        return Response.json([
+          { page: 1, pages: 1, per_page: 50, total: 1 },
+          [
+            {
+              id: 'SP.POP.TOTL',
+              name: 'Population, total',
+              source: { id: '50', value: 'Subnational Population' },
+            },
+          ],
+        ]);
+      }
+      if (url.pathname === '/v2/sources/50/concepts') {
+        return Response.json({
+          source: [
+            {
+              id: '50',
+              name: 'Subnational Population',
+              concept: [{ id: 'Country' }, { id: 'Series' }, { id: 'Time' }],
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/v2/sources/50/country') {
+        return Response.json({
+          pages: 1,
+          source: [
+            {
+              concept: [
+                {
+                  variable: [
+                    { id: 'IND_Kerala_IN.KL_1495_IND016', value: 'India, Kerala' },
+                    { id: 'VNM', value: 'Viet Nam' },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/v2/sources/50/time') {
+        return Response.json({
+          pages: 1,
+          source: [{ concept: [{ variable: [{ id: 'YR2024', value: '2024' }] }] }],
+        });
+      }
+      if (url.pathname.startsWith('/v2/sources/50/country/')) {
+        return Response.json({
+          pages: 1,
+          source: {
+            id: '50',
+            name: 'Subnational Population',
+            data: [
+              {
+                variable: [
+                  {
+                    concept: 'Country',
+                    id: 'IND_Kerala_IN.KL_1495_IND016',
+                    value: 'India, Kerala',
+                  },
+                  { concept: 'Series', id: 'SP.POP.TOTL', value: 'Population, total' },
+                  { concept: 'Time', id: 'YR2024', value: '2024' },
+                ],
+                value: 35_000_000,
+              },
+              {
+                variable: [
+                  { concept: 'Country', id: 'VNM', value: 'Viet Nam' },
+                  { concept: 'Series', id: 'SP.POP.TOTL', value: 'Population, total' },
+                  { concept: 'Time', id: 'YR2024', value: '2024' },
+                ],
+                value: 100_000_000,
+              },
+            ],
+          },
+        });
+      }
+      throw new Error(`unmocked fetch: ${url.href}`);
+    });
+
+    const result = await runToolContract(
+      worldbankGetData,
+      {
+        source_id: '50',
+        indicator_id: 'SP.POP.TOTL',
+        countries: ['IND_Kerala_IN.KL_1495_IND016', 'Vietnam'],
+        date_range: '2024',
+      },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      notice?: string;
+      data: Array<{ countryCode: string }>;
+    };
+    expect(structured.data.map((d) => d.countryCode)).toEqual([
+      'IND_Kerala_IN.KL_1495_IND016',
+      'VN',
+    ]);
+    expect(structured.notice).toContain('"Vietnam" resolved as VNM.');
+    expect(textOf(result)).toContain('"Vietnam" resolved as VNM.');
+  });
+
+  // ─── Missing-economy disclosure & entity matching (#111) ──────────────────
+
+  it.each([1, 2, 3])(
+    'names missing requested economies on date_range across every page (page %i)',
+    async (pageNumber) => {
+      const hciRow = (
+        id: string,
+        iso3: string,
+        name: string,
+        date: string,
+        value: number | null,
+      ) => ({
+        indicator: { id: 'HD.HCI.OVRL', value: 'Human Capital Index (HCI) (scale 0-1)' },
+        country: { id, value: name },
+        countryiso3code: iso3,
+        date,
+        value,
+        unit: '',
+        obs_status: '',
+        decimal: 1,
+      });
+      serve({
+        data: () => [
+          {
+            page: 1,
+            pages: 1,
+            per_page: 20000,
+            total: 4,
+            sourceid: '63',
+            lastupdated: '2020-09-21',
+          },
+          [
+            hciRow('IN', 'IND', 'India', '2020', 0.4935),
+            hciRow('IN', 'IND', 'India', '2018', 0.4848),
+            hciRow('US', 'USA', 'United States', '2020', 0.7018),
+            hciRow('US', 'USA', 'United States', '2018', 0.7137),
+          ],
+        ],
+      });
+
+      const result = await call({
+        indicator_id: 'HD.HCI.OVRL',
+        countries: 'USA;wld;IND',
+        date_range: '2017:2020',
+        per_page: 2,
+        page: pageNumber,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as { notice?: string; totalCount: number };
+      expect(structured.totalCount).toBe(4);
+      expect(structured.notice).toContain('No observations returned for wld.');
+      expect(structured.notice).not.toContain('USA');
+      expect(structured.notice).not.toContain('IND');
+      expect(textOf(result)).toContain('No observations returned for wld.');
+      if (pageNumber === 3) {
+        expect(structured.notice).toContain('Page 3 is past the end');
+      }
+    },
+  );
+
+  it('names missing requested economies on mrv and composes with country-name resolution', async () => {
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 2, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('VN', 'VNM', 'Viet Nam', 0.69), row('US', 'USA', 'United States', 0.7)],
+      ],
+    });
+
+    const result = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;Vietnam;1W',
+      mrv: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as { notice?: string };
+    expect(structured.notice).toContain('"Vietnam" resolved as VNM.');
+    expect(structured.notice).toContain('No observations returned for 1W.');
+    expect(structured.notice).not.toContain('No observations returned for VNM');
+    expect(textOf(result)).toContain('No observations returned for 1W.');
+  });
+
+  it('checks single-page no-date reads directly without fetching the source country listing', async () => {
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 50, total: 2, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('IN', 'IND', 'India', 0.49), row('US', 'USA', 'United States', 0.7)],
+      ],
+    });
+
+    const result = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;WLD;IND',
+      noScope: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as { notice?: string };
+    expect(structured.notice).toContain('No observations returned for WLD.');
+    expect(textOf(result)).toContain('No observations returned for WLD.');
+    expect(urls().some((u) => new URL(u).pathname === '/v2/sources/63/country')).toBe(false);
+  });
+
+  it('checks multi-page and past-end no-date reads via cached /v2/sources/{s}/country with no extra data read', async () => {
+    serve({
+      data: (_codes, _id, url) => {
+        const p = Number(url.searchParams.get('page') ?? '1');
+        return [
+          { page: p, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+          p === 1 ? [row('IN', 'IND', 'India', 0.49)] : [],
+        ];
+      },
+      sourceCountries: (sourceId) => ({
+        pages: 1,
+        source: [
+          {
+            id: sourceId,
+            concept: [
+              {
+                id: 'Country',
+                variable: [
+                  { id: 'IND', value: 'India' },
+                  { id: 'USA', value: 'United States' },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    const page1 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'us;WLD;in',
+      noScope: true,
+      per_page: 5,
+      page: 1,
+    });
+    const page10 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'us;WLD;in',
+      noScope: true,
+      per_page: 5,
+      page: 10,
+    });
+
+    for (const res of [page1, page10]) {
+      expect(res.isError).toBeFalsy();
+      const structured = res.structuredContent as { notice?: string };
+      expect(structured.notice).toContain('No observations returned for WLD.');
+      expect(structured.notice).not.toContain('us');
+      expect(structured.notice).not.toContain('in');
+      expect(textOf(res)).toContain('No observations returned for WLD.');
+    }
+    expect((page10.structuredContent as { notice?: string }).notice).toContain(
+      'Page 10 is past the end',
+    );
+    // 1 data read per call (no extra data read) + 1 cached /v2/sources/63/country total.
+    expect(urls().filter((u) => new URL(u).pathname.includes('/indicator/'))).toHaveLength(2);
+    expect(urls().filter((u) => new URL(u).pathname === '/v2/sources/63/country')).toHaveLength(1);
+  });
+
+  it('degrades cleanly when the optional source country listing fails on a multi-page no-date read', async () => {
+    serve({
+      data: () => [
+        { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('IN', 'IND', 'India', 0.49)],
+      ],
+      sourceCountries: () => new Response('Server error', { status: 500 }),
+    });
+
+    const result = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;WLD;IND',
+      noScope: true,
+      per_page: 5,
+      page: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    // Propagates caller abort during the optional multi-page source listing lookup.
+    const controller = new AbortController();
+    const cause = serviceUnavailable('Client disconnected');
+    serve({
+      data: () => [
+        { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('IN', 'IND', 'India', 0.49)],
+      ],
+      sourceCountries: () => {
+        controller.abort(cause);
+        return new Response('Server error', { status: 500 });
+      },
+    });
+    await expect(
+      getWorldBankApiService().getData(
+        { indicatorId: 'HD.HCI.OVRL', countries: 'USA;WLD;IND', page: 1, perPage: 5 },
+        createMockContext({ signal: controller.signal }),
+      ),
+    ).rejects.toBe(cause);
+  });
+
+  it('matches Kosovo (KV/""), Nauru (""/""), Gibraltar (""/""), and source-only TWN/JEY by entity name without false mrnev omissions', async () => {
+    // Capture 5a: HCI with Kosovo (KV/"") + Nauru (""/"" non-null) + Gibraltar (""/"" null) + WLD (absent)
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 4, sourceid: '63', lastupdated: '2020-09-21' },
+        [
+          row('US', 'USA', 'United States', 0.7018),
+          row('KV', '', 'Kosovo', 0.5673),
+          row('', '', 'Nauru', 0.5084),
+          row('', '', 'Gibraltar', null),
+        ],
+      ],
+    });
+
+    const hci = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA,XKX,NRU,GIB,WLD',
+      mrnev: 1,
+    });
+    expect(hci.isError).toBeFalsy();
+    const hciNotice = (hci.structuredContent as { notice?: string }).notice ?? '';
+    expect(hciNotice).toContain('No non-null value selected for GIB.');
+    expect(hciNotice).toContain('No observations returned for WLD.');
+    expect(hciNotice).not.toContain('XKX');
+    expect(hciNotice).not.toContain('NRU');
+    expect(textOf(hci)).toContain(hciNotice);
+
+    // Also works when caller passes ISO2 XK on past-end page.
+    const hciIso2 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA,XK,WLD',
+      mrnev: 1,
+      page: 2,
+    });
+    const hciIso2Notice = (hciIso2.structuredContent as { notice?: string }).notice ?? '';
+    expect(hciIso2Notice).toContain('No observations returned for WLD.');
+    expect(hciIso2Notice).not.toContain('XK');
+
+    // Capture 5b: WGI (source 3) with Taiwan, China (""/"") and Jersey (""/"") absent from /v2/country.
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 3, sourceid: '3', lastupdated: '2026-09-25' },
+        [
+          row('US', 'USA', 'United States', 1.1254),
+          row('', '', 'Taiwan, China', 1.2226),
+          row('', '', 'Jersey', 1.025),
+        ],
+      ],
+      sourceCountries: () => ({
+        pages: 1,
+        source: [
+          {
+            id: '3',
+            concept: [
+              {
+                id: 'Country',
+                variable: [
+                  { id: 'USA', value: 'United States' },
+                  { id: 'TWN', value: 'Taiwan, China' },
+                  { id: 'JEY', value: 'Jersey' },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    const wgi = await call({
+      indicator_id: 'GOV_WGI_CC.EST',
+      countries: 'USA,TWN,JEY',
+      mrnev: 1,
+    });
+    expect(wgi.isError).toBeFalsy();
+    expect((wgi.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    const wgiWithMissing = await call({
+      indicator_id: 'GOV_WGI_CC.EST',
+      countries: 'USA,TWN,JEY,WLD',
+      mrnev: 1,
+    });
+    const wgiNotice = (wgiWithMissing.structuredContent as { notice?: string }).notice ?? '';
+    expect(wgiNotice).toContain('No observations returned for WLD.');
+    expect(wgiNotice).not.toContain('TWN');
+    expect(wgiNotice).not.toContain('JEY');
+  });
+
+  it('leaves countries="all" without a missing-economy notice and degrades on XML id-160 source listings', async () => {
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 1, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('US', 'USA', 'United States', 0.7018)],
+      ],
+    });
+    const allRes = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'all',
+      date_range: '2025',
+    });
+    expect(allRes.isError).toBeFalsy();
+    expect((allRes.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    serve({
+      data: () => [
+        { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+        [row('IN', 'IND', 'India', 0.49)],
+      ],
+      sourceCountries: () =>
+        new Response(
+          '<wb:error xmlns:wb="http://www.worldbank.org"><wb:message id="160" key="Data not found.">The requested data was not found.</wb:message></wb:error>',
+          { status: 200, headers: { 'content-type': 'application/xml' } },
+        ),
+    });
+    const xmlDegraded = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;WLD;IND',
+      noScope: true,
+      per_page: 5,
+      page: 1,
+    });
+    expect(xmlDegraded.isError).toBeFalsy();
+    expect((xmlDegraded.structuredContent as { notice?: string }).notice).toBeUndefined();
   });
 });

@@ -140,3 +140,39 @@ export function selectLatest<T>(
     short,
   };
 }
+
+/**
+ * Run {@link selectLatest} independently per group (e.g. per indicator) so
+ * series with differing calendars or latest periods never mask one another.
+ * When `frequency` is omitted, each group chooses its own period form via
+ * {@link selectionForm}. Output rows preserve input order.
+ */
+export function selectLatestByGroup<T>(
+  rows: readonly T[],
+  selection: LatestSelection,
+  frequency: PeriodForm | undefined,
+  read: RowReader<T>,
+  groupOf: (row: T) => string,
+  expectedGroups?: readonly string[],
+): LatestRows<T> {
+  if (rows.length === 0) return { rows: [], complete: false, short: [] };
+
+  const groups = Map.groupBy(rows, groupOf);
+  const kept = new Set<T>();
+  const short: string[] = [];
+  let complete = expectedGroups === undefined || expectedGroups.every((group) => groups.has(group));
+
+  for (const groupRows of groups.values()) {
+    const form = frequency ?? selectionForm(groupRows.map(read.period));
+    const selected = selectLatest(groupRows, selection, form, read);
+    for (const row of selected.rows) kept.add(row);
+    for (const series of selected.short) short.push(series);
+    if (!selected.complete) complete = false;
+  }
+
+  return {
+    rows: rows.filter((row) => kept.has(row)),
+    complete,
+    short,
+  };
+}

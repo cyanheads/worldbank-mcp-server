@@ -14,6 +14,7 @@ import { worldbankGetCountry } from '@/mcp-server/tools/definitions/worldbank-ge
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
 import { worldbankGetIndicator } from '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js';
 import { worldbankGetPoverty } from '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js';
+import { worldbankGetProjectDocuments } from '@/mcp-server/tools/definitions/worldbank-get-project-documents.tool.js';
 import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 import { worldbankListSources } from '@/mcp-server/tools/definitions/worldbank-list-sources.tool.js';
 import { worldbankListTopics } from '@/mcp-server/tools/definitions/worldbank-list-topics.tool.js';
@@ -27,12 +28,12 @@ vi.mock('@/config/server-config.js', () => ({
 }));
 
 /**
- * Ceiling on the nine tools' server-authored prose, in UTF-8 bytes: the served
+ * Ceiling on the ten tools' server-authored prose, in UTF-8 bytes: the served
  * figure when the ceiling was last set, rounded up to the next 1,000 B. Prose
  * added past that slack fails here; a wording pass that cuts the figure lowers
  * the ceiling to the new figure, rounded the same way.
  */
-const PROSE_CEILING_BYTES = 31_000;
+const PROSE_CEILING_BYTES = 33_000;
 
 const TOOLS = [
   worldbankListTopics,
@@ -44,6 +45,7 @@ const TOOLS = [
   worldbankGetData,
   worldbankGetPoverty,
   worldbankSearchProjects,
+  worldbankGetProjectDocuments,
 ];
 
 /** The `tools/list` result a 2026-07-28 client reads for `tools`. */
@@ -130,7 +132,7 @@ describe('served tools/list prose', () => {
     });
   });
 
-  it('keeps the nine tools under PROSE_CEILING_BYTES', async () => {
+  it('keeps the ten tools under PROSE_CEILING_BYTES', async () => {
     const served = await servedTools(TOOLS);
     expect(served.map((entry) => entry.name).sort()).toEqual(TOOLS.map((def) => def.name).sort());
 

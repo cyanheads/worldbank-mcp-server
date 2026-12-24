@@ -312,6 +312,7 @@ describe('readRow', () => {
       value: 627080,
     };
     expect(readRow(raw, 'Version')).toEqual({
+      indicatorId: 'SM.POP.REFG.OR',
       countryId: 'SDN',
       countryName: 'Sudan',
       period: '2015',

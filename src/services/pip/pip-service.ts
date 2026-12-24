@@ -1243,6 +1243,8 @@ export class PipService {
     gapFillUnavailable: boolean;
     /** Economies PIP publishes only as model estimates, left out because `fillGaps` was off. */
     modelOnly: string[];
+    /** Explicitly requested codes (excluding `all` and `modelOnly`) with no row in the complete result, in caller spelling. */
+    missingCountries: string[];
     pppVersion: string;
     releaseVersion: string;
   }> {
@@ -1259,14 +1261,20 @@ export class PipService {
       perPage,
     } = opts;
 
-    const requested = [
-      ...new Set(
-        countries.map((code) => {
-          const upper = code.trim().toUpperCase();
-          return WDI_GROUP_SPELLINGS[upper] ?? upper;
-        }),
-      ),
-    ];
+    const callerSpelling = new Map<string, string>();
+    const requested: string[] = [];
+    const seenRequested = new Set<string>();
+    for (const rawCode of countries) {
+      const trimmed = rawCode.trim();
+      const upper = trimmed.toUpperCase();
+      const pipCode = WDI_GROUP_SPELLINGS[upper] ?? upper;
+      const listed = listedCode(pipCode).toUpperCase();
+      if (!callerSpelling.has(listed)) callerSpelling.set(listed, trimmed);
+      if (!seenRequested.has(pipCode)) {
+        seenRequested.add(pipCode);
+        requested.push(pipCode);
+      }
+    }
     const [resolved, regions] = await Promise.all([
       this.resolveVersion(opts.pppVersion, ctx),
       requested.some((code) => code !== 'ALL')
@@ -1295,6 +1303,18 @@ export class PipService {
     ]);
 
     const rows = [...economyResult.rows, ...aggregateRows].sort(compareRows);
+    const modelOnlySet = new Set(economyResult.modelOnly.map((code) => code.toUpperCase()));
+    const presentCodes = new Set(rows.map((row) => row.countryCode.toUpperCase()));
+    const missingCountries: string[] = [];
+    for (const pipCode of requested) {
+      if (pipCode === 'ALL') continue;
+      const listed = listedCode(pipCode).toUpperCase();
+      if (modelOnlySet.has(pipCode) || modelOnlySet.has(listed)) continue;
+      if (!presentCodes.has(listed)) {
+        missingCountries.push(callerSpelling.get(listed) ?? listedCode(pipCode));
+      }
+    }
+
     const size = Math.min(perPage, MAX_ESTIMATES_PER_PAGE);
     const start = (page - 1) * size;
 
@@ -1308,6 +1328,7 @@ export class PipService {
       gapFilled: economyResult.gapFilled,
       gapFillUnavailable: economyResult.gapFillUnavailable,
       modelOnly: economyResult.modelOnly,
+      missingCountries,
       pppVersion: resolved.pppVersion,
       releaseVersion: resolved.releaseVersion,
     };

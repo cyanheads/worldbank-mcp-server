@@ -21,7 +21,14 @@ vi.mock('@/services/worldbank/worldbank-service.js', () => ({
 const mockIndicator = {
   id: 'NY.GDP.PCAP.CD',
   name: 'GDP per capita (current US$)',
-  unit: 'US$',
+  unit: 'current US$',
+  aggregationMethod: 'Weighted average',
+  periodicity: 'Annual',
+  referencePeriod: '1960-2025',
+  license: 'CC BY-4.0',
+  methodology: null as string | null,
+  limitations: null as string | null,
+  otherNotes: null as string | null,
   sourceId: '2',
   sourceName: 'World Development Indicators',
   sourceNote: 'GDP per capita is gross domestic product divided by midyear population.',
@@ -64,10 +71,58 @@ describe('worldbankIndicatorResource', () => {
     expect(result).toMatchObject({
       id: 'NY.GDP.PCAP.CD',
       name: 'GDP per capita (current US$)',
-      unit: 'US$',
+      unit: 'current US$',
+      aggregationMethod: 'Weighted average',
+      periodicity: 'Annual',
+      referencePeriod: '1960-2025',
+      license: 'CC BY-4.0',
       sourceName: 'World Development Indicators',
     });
     expect(result.topics).toHaveLength(2);
+    expect(result).not.toHaveProperty('methodology');
+    expect(result).not.toHaveProperty('limitations');
+    expect(result).not.toHaveProperty('otherNotes');
+    expect(result).not.toHaveProperty('notice');
+  });
+
+  it('includes notice on output when series metadata fetch degraded, and omits long methodology fields', async () => {
+    const notice =
+      'Series metadata could not be read from the World Bank API; unit, aggregationMethod, periodicity, referencePeriod, and license were left at their catalog defaults.';
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({
+      getIndicator: vi.fn().mockResolvedValue({
+        ...mockIndicator,
+        unit: '',
+        aggregationMethod: null,
+        periodicity: null,
+        referencePeriod: null,
+        license: null,
+        methodology: 'should not leak',
+        limitations: 'should not leak',
+        otherNotes: 'should not leak',
+        metadataNotice: notice,
+      }),
+    } as never);
+
+    const { worldbankIndicatorResource } = await import(
+      '@/mcp-server/resources/definitions/worldbank-indicator.resource.js'
+    );
+    const ctx = createMockContext({ errors: worldbankIndicatorResource.errors });
+    const params = paramsOf(worldbankIndicatorResource).parse({ indicatorId: 'SI.POV.GINI' });
+    const result = await worldbankIndicatorResource.handler(params, ctx);
+    expect(result).toMatchObject({
+      unit: '',
+      aggregationMethod: null,
+      periodicity: null,
+      referencePeriod: null,
+      license: null,
+      notice,
+    });
+    expect(result).not.toHaveProperty('methodology');
+    expect(result).not.toHaveProperty('limitations');
+    expect(result).not.toHaveProperty('otherNotes');
+    expect(result).not.toHaveProperty('metadataNotice');
+    expect(worldbankIndicatorResource.output?.safeParse(result).success).toBe(true);
   });
 
   it.each([
@@ -172,6 +227,13 @@ describe('worldbankIndicatorResource', () => {
         id: 'SH.XPD.CHEX.GD.ZS',
         name: 'Current health expenditure (% of GDP)',
         unit: '',
+        aggregationMethod: null,
+        periodicity: null,
+        referencePeriod: null,
+        license: null,
+        methodology: null,
+        limitations: null,
+        otherNotes: null,
         sourceId: '2',
         sourceName: 'World Development Indicators',
         sourceNote: '',

@@ -59,6 +59,23 @@ describe('worldbankSearchIndicators', () => {
     expect(result.indicators[0]?.id).toBe('NY.GDP.PCAP.CD');
   });
 
+  it('forwards subscript and accented queries unchanged to the service and echoes them', async () => {
+    const searchIndicators = vi.fn().mockResolvedValue(mockSearchResult);
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({ searchIndicators } as never);
+    const { worldbankSearchIndicators } = await import(
+      '@/mcp-server/tools/definitions/worldbank-search-indicators.tool.js'
+    );
+    for (const query of ['CO₂ emissions', 'PM₂.₅', "Côte d'Ivoire", 'km²']) {
+      const result = await runToolContract(worldbankSearchIndicators, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        appliedFilters: { query },
+        effectiveQuery: `query="${query}"`,
+      });
+    }
+  });
+
   it('populates enrichment with totalCount, pagination, and effectiveQuery', async () => {
     const { worldbankSearchIndicators } = await import(
       '@/mcp-server/tools/definitions/worldbank-search-indicators.tool.js'

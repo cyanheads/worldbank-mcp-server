@@ -21,6 +21,7 @@ import {
   McpError,
   notFound,
   serviceUnavailable,
+  timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -28,13 +29,21 @@ import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
   type CallAttempt,
+  callDeadlineRemainingMs,
   retryWithinCallDeadline,
   withCallDeadline,
 } from '@/services/call-deadline.js';
 import { plainProse } from '@/services/plain-prose.js';
 import { MAX_COUNTRIES_PER_PAGE, MAX_OBSERVATIONS_PER_PAGE } from '@/services/response-budget.js';
 import { awaitSharedLoad, sharedLoadContext } from '@/services/shared-load.js';
-import { isAllSelector } from './identifiers.js';
+import { compactCountryName, foldText, lookupCountryAlias } from './country-aliases.js';
+import {
+  COUNTRY_CODE,
+  dedupeIndicatorIds,
+  isAllSelector,
+  splitCountryCodes,
+  splitIndicatorIds,
+} from './identifiers.js';
 import {
   fullSpan,
   type LatestSelection,
@@ -42,6 +51,7 @@ import {
   type RowReader,
   selectionForm,
   selectLatest,
+  selectLatestByGroup,
 } from './latest-values.js';
 import {
   isWithinWindow,
@@ -51,7 +61,8 @@ import {
   parseDateWindow,
   periodForm,
   periodFromToken,
-  widenSingletonWindow,
+  resolveDateRangeFrequency,
+  singletonRecoveryPlan,
 } from './periods.js';
 import {
   defaultSelection,
@@ -67,6 +78,7 @@ import {
 } from './source-scoped.js';
 import type {
   Country,
+  CountryCandidate,
   DataPoint,
   DimensionSelection,
   DimensionValue,
@@ -75,11 +87,13 @@ import type {
   RawCountry,
   RawDataPoint,
   RawIndicator,
+  RawSeriesMetadata,
   RawSource,
   RawSourceData,
   RawSourceListing,
   RawSourceObservation,
   RawTopic,
+  ResolvedCountryName,
   Source,
   SourceScopedDisclosure,
   Topic,
@@ -95,6 +109,7 @@ type FetchOptions = {
   /** Per-attempt timeout inside a shared load; on a caller's path the call deadline sets it. */
   loadAttemptMs?: number;
   expectedStatuses?: number[];
+  maxRetries?: number;
 };
 
 // ─── Error detection ─────────────────────────────────────────────────────────
@@ -171,6 +186,24 @@ const REQUEST_TIMEOUT_MS = 15_000;
  * so it gets far more headroom than {@link REQUEST_TIMEOUT_MS}.
  */
 const BULK_TIMEOUT_MS = 60_000;
+
+/** Per-call timeout for optional series metadata enrichment on indicator lookups. */
+const SERIES_METADATA_TIMEOUT_MS = 5_000;
+
+/** Per-call timeout for optional missing-economy reference lookups after primary data arrives. */
+const OPTIONAL_COVERAGE_TIMEOUT_MS = 5_000;
+
+/** Per-probe timeout for optional alternate-form recovery after an empty singleton read. */
+const OPTIONAL_RECOVERY_TIMEOUT_MS = 10_000;
+
+/** Maximum candidate countries displayed in a `country_not_found` error message. */
+const COUNTRY_CANDIDATE_SAMPLE_SIZE = 10;
+
+/** Bounded concurrency for cold per-ID catalog lookups on multi-indicator standard calls. */
+const MULTI_INDICATOR_LOOKUP_CONCURRENCY = 6;
+
+/** How many recent archive versions to name when multi-ID requires `dimension_value`. */
+const VERSION_SAMPLE_SIZE = 5;
 
 /**
  * Bound on a reference load shared by concurrent callers, which runs under no
@@ -298,8 +331,46 @@ function normalizeIndicatorDetail(raw: RawIndicator): IndicatorDetail {
     ...normalizeIndicator(raw),
     unit: raw.unit ?? '',
     sourceOrganization: raw.sourceOrganization?.trim() ?? '',
+    aggregationMethod: null,
+    periodicity: null,
+    referencePeriod: null,
+    license: null,
+    methodology: null,
+    limitations: null,
+    otherNotes: null,
   };
 }
+
+/** Notice returned when optional series metadata could not be read from upstream. */
+function seriesMetadataNotice(includeMethodology: boolean): string {
+  const fields = includeMethodology
+    ? 'unit, aggregationMethod, periodicity, referencePeriod, license, methodology, limitations, and otherNotes'
+    : 'unit, aggregationMethod, periodicity, referencePeriod, and license';
+  return `Series metadata could not be read from the World Bank API; ${fields} were left at their catalog defaults.`;
+}
+
+/** Parsed fields extracted from `/v2/sources/{source}/series/{id}/metadata`. */
+type SeriesMetadataResult = {
+  unit?: string;
+  aggregationMethod: string | null;
+  periodicity: string | null;
+  referencePeriod: string | null;
+  license: string | null;
+  methodology: string | null;
+  limitations: string | null;
+  otherNotes: string | null;
+  notice?: string;
+};
+
+const EMPTY_SERIES_METADATA: SeriesMetadataResult = {
+  aggregationMethod: null,
+  periodicity: null,
+  referencePeriod: null,
+  license: null,
+  methodology: null,
+  limitations: null,
+  otherNotes: null,
+};
 
 /**
  * Names are trimmed: upstream ends some in a space (`SSF` "Sub-Saharan Africa ",
@@ -325,31 +396,79 @@ function normalizeCountry(raw: RawCountry): Country {
 }
 
 /**
- * `value` in the form a listing `filter` compares: {@link normalizeForMatch}
- * after decomposing it and dropping its combining marks, so diacritics fold
- * (`Pärnu` → `parnu`, `Pacífico` → `pacifico`).
- */
-function matchText(value: string): string {
-  return normalizeForMatch(value.normalize('NFKD').replace(/\p{M}+/gu, ''));
-}
-
-/**
- * The entries whose id and name, read together, contain every word of
- * `filter`, both in {@link matchText} form. A word may sit inside a longer one
- * (`zm` matches `ZM.WE`) and order is free (`nairobi kenya`). Words are
- * deduplicated, so a repeated word costs nothing and the work stays bounded by
+ * The entries matching `filter` by words in id and name together (in
+ * {@link normalizeForMatch} form, order-free, allowing substring words), OR by
+ * exact compact name (`"Vietnam"` → `"Viet Nam"`), OR by static alias target ID
+ * (`"South Korea"` → `KOR`). Words are deduplicated so work stays bounded by
  * the listing whatever the filter's length.
  */
-function matchingEntries<T>(entries: T[], filter: string, text: (entry: T) => string): T[] {
-  const words = [...new Set(matchText(filter).split(' '))].filter(Boolean);
+function matchingCountryEntries<T>(
+  entries: T[],
+  filter: string,
+  describe: (entry: T) => { id: string; name: string },
+): T[] {
+  const words = [...new Set(normalizeForMatch(filter).split(' '))].filter(Boolean);
+  if (words.length === 0) return [...entries];
+  const compactFilter = compactCountryName(filter);
+  const aliasCode = lookupCountryAlias(filter);
   return entries.filter((entry) => {
-    const haystack = matchText(text(entry));
-    return words.every((word) => haystack.includes(word));
+    const { id, name } = describe(entry);
+    const haystack = normalizeForMatch(`${id} ${name}`);
+    if (words.every((word) => haystack.includes(word))) return true;
+    if (compactFilter && compactCountryName(name) === compactFilter) return true;
+    if (aliasCode !== undefined && id.toUpperCase() === aliasCode) return true;
+    return false;
   });
 }
 
-/** Verified source-15 groupings absent from the global country index; historical economies are excluded. */
-const GEM_AGGREGATES: ReadonlySet<string> = new Set([
+/**
+ * Whole-word candidates among non-aggregate countries for one or more unresolved
+ * caller tokens, deduplicated in index order. Never auto-resolves; supplies
+ * actionable suggestions on `country_not_found`.
+ */
+function findCountryCandidates(tokens: readonly string[], index: CountryIndex): CountryCandidate[] {
+  const seen = new Set<string>();
+  const matches: CountryCandidate[] = [];
+  for (const token of tokens) {
+    const words = [...new Set(normalizeForMatch(token).split(' '))].filter(Boolean);
+    if (words.length === 0) continue;
+    for (const entity of index.nonAggregates) {
+      if (seen.has(entity.id)) continue;
+      const nameWords = new Set(normalizeForMatch(entity.name).split(' '));
+      if (words.every((word) => nameWords.has(word))) {
+        seen.add(entity.id);
+        matches.push({ id: entity.id, name: entity.name });
+      }
+    }
+  }
+  return matches;
+}
+
+/** Format a `country_not_found` message, listing candidate `id (name)` pairs when any exist. */
+function formatCountryNotFoundMessage(
+  badCodes: string,
+  candidates: readonly CountryCandidate[],
+  detail?: string,
+): string {
+  const detailPart = detail ? ` Detail: ${detail}.` : '';
+  let candidatePart = '';
+  if (candidates.length > 0) {
+    const shown = candidates
+      .slice(0, COUNTRY_CANDIDATE_SAMPLE_SIZE)
+      .map((c) => `${c.id} (${c.name})`)
+      .join(', ');
+    candidatePart = ` Matching countries: ${shown}${candidates.length > COUNTRY_CANDIDATE_SAMPLE_SIZE ? ', …' : ''}.`;
+  }
+  return `Country code(s) "${badCodes}" not valid.${detailPart}${candidatePart} Use worldbank_list_countries to browse valid codes.`;
+}
+
+/**
+ * Verified source-defined aggregate groupings absent from `/v2/country` across
+ * Indicators v2 sources (117 codes; zero collisions with individual economies,
+ * former states, legacy spellings, or subnational entities).
+ */
+const SOURCE_AGGREGATES: ReadonlySet<string> = new Set([
+  // Sources 15 (all 14); 27 (AME, EMD, WLT)
   'AME',
   'DEV',
   'EMD',
@@ -364,7 +483,141 @@ const GEM_AGGREGATES: ReadonlySet<string> = new Set([
   'SSP',
   'HIY',
   'WLT',
+  // Sources 12 (all 3); 19, 43, 75 (FCS); 35 (LNX)
+  'FCS',
+  'FTI',
+  'LNX',
+  // Source 57 (plus FCS above)
+  'NOC',
+  'OEC',
+  'EEC',
+  'EER',
+  'LIX',
+  'LIO',
+  'LSA',
+  'SXN',
+  'CNI',
+  'ISD',
+  // Source 35 (plus NOC, OEC, LNX above)
+  'CCA',
+  'GCA',
+  'GCN',
+  'GEA',
+  'GEE',
+  'GEJ',
+  'GEU',
+  'GLC',
+  'GNA',
+  'GOC',
+  'GSA',
+  'GSE',
+  'GSS',
+  'GWA',
+  'GWL',
+  'NAR',
+  // Sources 90 (all 11); 62, 78 (regional 7)
+  'EAB',
+  'ECB',
+  'LCB',
+  'MEB',
+  'NAB',
+  'SAB',
+  'SSB',
+  'HIB',
+  'LIB',
+  'LMB',
+  'UMB',
+  // Source 71
+  'ASP',
+  'CIS',
+  'EUO',
+  'SAM',
+  'WAS',
+  // Source 58
+  '8AF',
+  '8AS',
+  '8EU',
+  '8LC',
+  '8NM',
+  '8OC',
+  '9CS',
+  '9ES',
+  '9EU',
+  '9LC',
+  '9NM',
+  '9OC',
+  '9SS',
+  '9WN',
+  'HAF',
+  'HAM',
+  'HAS',
+  'HEM',
+  'HEU',
+  'HWP',
+  // Source 37
+  'ANR',
+  'LCR',
+  'MCA',
+  'SCE',
+  // Source 18
+  'DFS',
+  'DNF',
+  // Source 32
+  'SID',
+  // Source 54
+  'BLX',
+  'BOT',
+  'CPI',
+  'DAC',
+  'GIJ',
+  'MLA',
+  'PCI',
+  'ROW',
+  'TOT',
+  'WIS',
+  // Sources 69, 73
+  'BCEAO',
+  'BEAC',
+  // Source 80
+  'XCA',
+  'XCB',
+  'XCF',
+  'XEA',
+  'XEC',
+  'XEE',
+  'XEF',
+  'XER',
+  'XNA',
+  'XNF',
+  'XOC',
+  'XSA',
+  'XSC',
+  'XSE',
+  'XSM',
+  'XSU',
+  'XTW',
+  'XWF',
+  'XWS',
 ]);
+
+/**
+ * True when an observation's entity is an aggregate according to `/v2/country`
+ * or the verified cross-source grouping set, checked against both identifiers
+ * (uppercased) so source-27 (`1T`/`WLT`) and source-15/source-scoped (`WLT`/`""`)
+ * classify identically.
+ */
+function isAggregateEntity(countryCode: string, countryIso3: string, index: CountryIndex): boolean {
+  const code = countryCode.toUpperCase();
+  const iso3 = countryIso3.toUpperCase();
+  return (
+    index.aggregateCodes.has(countryIso3) ||
+    index.aggregateCodes.has(countryCode) ||
+    index.aggregateCodes.has(iso3) ||
+    index.aggregateCodes.has(code) ||
+    SOURCE_AGGREGATES.has(iso3) ||
+    SOURCE_AGGREGATES.has(code)
+  );
+}
 
 /**
  * Normalize one data-endpoint row, completing its two codes from the country
@@ -374,21 +627,23 @@ const GEM_AGGREGATES: ReadonlySet<string> = new Set([
  * `country.id` (`KEN`) with `countryiso3code` empty. An entity the index does not
  * carry keeps what upstream sent.
  */
-function normalizeDataPoint(raw: Observation, index: CountryIndex, sourceId?: string): DataPoint {
+function normalizeDataPoint(
+  raw: Observation,
+  index: CountryIndex,
+  includeIndicatorId = false,
+): DataPoint {
   const entity = index.entities.get((raw.country?.id ?? '').toUpperCase());
   const countryCode = entity?.iso2 || (raw.country?.id ?? '');
   const countryIso3 = raw.countryiso3code || entity?.id || '';
   return {
+    ...(includeIndicatorId && raw.indicator?.id && { indicatorId: raw.indicator.id }),
     countryCode,
     countryIso3,
     countryName: raw.country?.value ?? '',
     date: raw.date ?? '',
     value: raw.value ?? null,
     obsStatus: raw.obs_status ?? '',
-    isAggregate:
-      index.aggregateCodes.has(countryIso3) ||
-      index.aggregateCodes.has(countryCode) ||
-      (sourceId === '15' && GEM_AGGREGATES.has(raw.country?.id ?? '')),
+    isAggregate: isAggregateEntity(countryCode, countryIso3, index),
   };
 }
 
@@ -480,15 +735,13 @@ function sampleIds(ids: readonly string[]): string {
 // ─── Keyword matching ────────────────────────────────────────────────────────
 
 /**
- * Lowercase and collapse every run of non-alphanumeric characters to a single
- * space. Indicator names are dense with punctuation — `GDP (current US$)`,
- * `Unemployment, female (% of female labor force)` — and splitting a query on
- * whitespace alone yields tokens like `us$)` or `(%)` that appear nowhere,
- * zeroing out queries a caller would reasonably expect to work.
+ * NFKD-fold, strip combining marks, lowercase, and collapse every run of
+ * non-alphanumeric characters to a single space. Handles subscript/superscript
+ * digits (`CO₂` → `co2`, `PM₂.₅` → `pm2 5`, `Km²` → `km2`), diacritics
+ * (`Côte` → `cote`, `Pärnu` → `parnu`), and punctuation-dense indicator names.
  */
 function normalizeForMatch(value: string): string {
-  return value
-    .toLowerCase()
+  return foldText(value)
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
@@ -624,12 +877,12 @@ function matchIndicators(indicators: readonly Indicator[], query: string): Indic
 
   const hits: Array<{ indicator: Indicator; tier: number }> = [];
   for (const indicator of indicators) {
-    const idAndName = `${indicator.id} ${indicator.name}`.toLowerCase();
+    const idAndName = foldText(`${indicator.id} ${indicator.name}`);
     if (tokens.every((token) => idAndName.includes(token))) {
       hits.push({ indicator, tier: matchTier(indicator, phrase, tokens) });
       continue;
     }
-    const note = indicator.sourceNote.toLowerCase();
+    const note = foldText(indicator.sourceNote);
     if (tokens.every((token) => idAndName.includes(token) || note.includes(token))) {
       hits.push({ indicator, tier: DESCRIPTION_ONLY_TIER });
     }
@@ -637,22 +890,133 @@ function matchIndicators(indicators: readonly Indicator[], query: string): Indic
   return rankHits(hits, phrase);
 }
 
+/** Pick the preferred common source across multiple indicators: WDI first, then live before archive, then lowest source ID. */
+function preferredCommonSource<T extends { sourceId: string; sourceName: string }>(
+  current: T,
+  candidate: T,
+): T {
+  const currentWdi = current.sourceId === WDI_SOURCE_ID;
+  const candidateWdi = candidate.sourceId === WDI_SOURCE_ID;
+  if (currentWdi !== candidateWdi) return candidateWdi ? candidate : current;
+  return preferredRow(current, candidate);
+}
+
+/** Run an async mapper over `items` with a fixed concurrency ceiling, preserving output order. */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index] as T);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 // ─── Observation reads ───────────────────────────────────────────────────────
 
 /** Fields needed for selection, cache checks, country resolution, and output. */
 type Observation = Pick<
   RawDataPoint,
-  'country' | 'countryiso3code' | 'date' | 'value' | 'obs_status'
+  'indicator' | 'country' | 'countryiso3code' | 'date' | 'value' | 'obs_status'
 >;
 
 /** One standard-endpoint read, with indicator metadata shared across its rows. */
 type SeriesRead = { paging: WbPage; items: Observation[]; indicator?: RawDataPoint['indicator'] };
 
-/** Exact country identities shared only within one complete standard data read. */
-type ObservationCountries = Map<
+/** Exact `{ id, value }` identities shared only within one complete standard data read. */
+type IdValuePool<T extends { id?: string; value?: string }> = Map<
   string | undefined,
-  Map<string | undefined, NonNullable<RawDataPoint['country']>>
+  Map<string | undefined, T>
 >;
+
+/** Intern an `{ id, value }` object inside `pool` so repeated rows share one reference. */
+function internIdValue<T extends { id?: string; value?: string }>(
+  entry: T,
+  pool: IdValuePool<T>,
+): T {
+  let names = pool.get(entry.id);
+  if (!names) {
+    names = new Map();
+    pool.set(entry.id, names);
+  }
+  const shared = names.get(entry.value);
+  if (shared) return shared;
+  names.set(entry.value, entry);
+  return entry;
+}
+
+/** One queried indicator's canonical ID and display name. */
+type IndicatorRef = { id: string; name: string };
+
+/** Non-empty source ID from an upstream paging envelope, falling back to `resolvedSourceId`. */
+function pagingSourceId(paging: WbPage, resolvedSourceId: string | undefined): string | undefined {
+  return (
+    (typeof paging.sourceid === 'string' && paging.sourceid.trim() !== ''
+      ? paging.sourceid.trim()
+      : undefined) ?? resolvedSourceId
+  );
+}
+
+/**
+ * Build the response's `indicator` + `indicators` summary from catalog-resolved
+ * indicators (filling any blank names from returned rows) or the single-indicator
+ * envelope fallback.
+ */
+function buildIndicatorSummary(
+  rows: readonly Observation[],
+  resolvedIndicators: readonly IndicatorRef[] | undefined,
+  fallbackMeta: RawDataPoint['indicator'],
+  fallbackId: string,
+): { indicator: IndicatorRef; indicators: IndicatorRef[] } {
+  if (!resolvedIndicators?.length) {
+    const primary: IndicatorRef = {
+      id: fallbackMeta?.id ?? fallbackId,
+      name: fallbackMeta?.value ?? '',
+    };
+    return { indicator: primary, indicators: [primary] };
+  }
+  const rowNames = new Map<string, string>();
+  for (const raw of rows) {
+    if (raw.indicator?.id && raw.indicator.value) {
+      rowNames.set(raw.indicator.id.toLowerCase(), raw.indicator.value);
+    }
+  }
+  const indicators = resolvedIndicators.map((ind) => ({
+    id: ind.id,
+    name: ind.name || rowNames.get(ind.id.toLowerCase()) || '',
+  }));
+  const [first] = indicators;
+  return { indicator: first ?? { id: fallbackId, name: '' }, indicators };
+}
+
+/** Group observed period strings by case-normalized indicator key. */
+function periodsByIndicator(rows: readonly Observation[]): Map<string, Set<string>> {
+  const byInd = new Map<string, Set<string>>();
+  for (const raw of rows) {
+    const indKey = observationIndicatorKey(raw);
+    let set = byInd.get(indKey);
+    if (!set) {
+      set = new Set();
+      byInd.set(indKey, set);
+    }
+    set.add(OBSERVATION_READER.period(raw));
+  }
+  return byInd;
+}
+
+/** Case-normalized indicator key of an observation, empty when absent. */
+function observationIndicatorKey(raw: Observation): string {
+  return (raw.indicator?.id ?? '').toLowerCase();
+}
 
 /**
  * The code a request path names a data row's entity by: the three-character
@@ -666,12 +1030,25 @@ function observationCode(raw: Observation): string {
 }
 
 /**
- * The series a data row belongs to: its code and its name. A code alone does not
- * identify an entity — Doing Business answers `CHN` for China, Beijing, and
- * Shanghai alike, and some sources send several entities with no code at all.
+ * The series a data row belongs to: its indicator (when present), code, and name.
+ * A code alone does not identify an entity — Doing Business answers `CHN` for
+ * China, Beijing, and Shanghai alike, and multi-indicator reads carry several
+ * indicators for each country.
  */
 function observationSeries(raw: Observation): string {
-  return `${observationCode(raw)}|${raw.country?.value ?? ''}`;
+  const entity = `${observationCode(raw)}|${raw.country?.value ?? ''}`;
+  return raw.indicator?.id ? `${raw.indicator.id.toLowerCase()}|${entity}` : entity;
+}
+
+/** Stable-sort observations into requested indicator order while preserving within-indicator order. */
+function sortObservationsByIndicators(
+  rows: readonly Observation[],
+  indicatorIds: readonly string[],
+): Observation[] {
+  if (indicatorIds.length <= 1 || rows.length <= 1) return [...rows];
+  const order = new Map(indicatorIds.map((id, index) => [id.toLowerCase(), index]));
+  const rank = (raw: Observation) => order.get(observationIndicatorKey(raw)) ?? order.size;
+  return rows.toSorted((a, b) => rank(a) - rank(b));
 }
 
 /** How the latest-value selection reads a standard-endpoint row. */
@@ -686,15 +1063,17 @@ const OBSERVATION_READER: RowReader<Observation> = {
  * it doesn't. The origin keys a data response by country path, `per_page`, and
  * `date` alone, so a request adding `mrv`, `mrnev`, or `frequency` to the same
  * three can answer this one, and Cloudflare then serves that body for the URL for
- * up to a day. An honest read is a rectangular grid — every entity
- * ({@link observationSeries}) at the same periods, null-filled — inside its window
- * at the window's own form. A read is suspect when:
+ * up to a day. An honest read is a rectangular grid per indicator — every entity
+ * ({@link observationSeries}) within each indicator at the same periods,
+ * null-filled — inside its window at the window's own form. A read is suspect
+ * when:
  * - its envelope is empty;
- * - its entities sit at different periods, as an `mrnev` body's countries do;
+ * - within any indicator, its entities sit at different periods, as an `mrnev`
+ *   body's countries do;
  * - it holds rows outside `date` at `date`'s own form, as an `mrv` body answering
  *   a window does;
- * - it lacks a period in `required`: the periods the first read returned, when
- *   this read widens it to the whole series.
+ * - it lacks a period in `required`: the periods the first read returned (globally
+ *   or per indicator), when this read widens it to the whole series.
  *
  * An honest result can look suspect too — an empty scope, or a window upstream
  * drops and answers with the whole series — and its re-read then matches it.
@@ -702,16 +1081,19 @@ const OBSERVATION_READER: RowReader<Observation> = {
 function suspectRead(
   items: readonly Observation[],
   date: string,
-  required?: ReadonlySet<string>,
+  required?: ReadonlySet<string> | ReadonlyMap<string, ReadonlySet<string>>,
 ): string | undefined {
   if (items.length === 0) return 'an empty envelope';
 
-  const grids = new Set(
-    [...Map.groupBy(items, observationSeries).values()].map((rows) =>
-      rows.map(OBSERVATION_READER.period).sort().join(','),
-    ),
-  );
-  if (grids.size > 1) return 'countries at different periods';
+  const byIndicator = Map.groupBy(items, observationIndicatorKey);
+  for (const groupRows of byIndicator.values()) {
+    const grids = new Set(
+      [...Map.groupBy(groupRows, observationSeries).values()].map((rows) =>
+        rows.map(OBSERVATION_READER.period).sort().join(','),
+      ),
+    );
+    if (grids.size > 1) return 'countries at different periods';
+  }
 
   const window = parseDateWindow(date);
   const windowForm = periodForm(date.split(':')[0] ?? '');
@@ -723,7 +1105,13 @@ function suspectRead(
     });
   if (outside) return `rows outside date=${date}`;
 
-  if (required) {
+  if (required && 'get' in required) {
+    for (const [indKey, reqPeriods] of required) {
+      const periods = new Set((byIndicator.get(indKey) ?? []).map((raw) => raw.date ?? ''));
+      const missing = [...reqPeriods].find((period) => !periods.has(period));
+      if (missing) return `no ${missing} row, which the first read returned`;
+    }
+  } else if (required) {
     const periods = new Set(items.map((raw) => raw.date ?? ''));
     const missing = [...required].find((period) => !periods.has(period));
     if (missing) return `no ${missing} row, which the first read returned`;
@@ -748,19 +1136,138 @@ function sameRows(a: readonly Observation[], b: readonly Observation[]): boolean
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
-/** One entity of the country listing: both identifiers, and whether it is an aggregate. */
-export type CountryEntity = { id: string; iso2: string; isAggregate: boolean };
+/** Deduplicate caller-supplied codes case-insensitively while preserving first spelling and order. */
+function dedupeCodes(codes: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const code of codes) {
+    const upper = code.toUpperCase();
+    if (seen.has(upper)) continue;
+    seen.add(upper);
+    unique.push(code);
+  }
+  return unique;
+}
 
-/** Every entity in the country listing, by either identifier, plus the aggregate codes. */
+/** Observed row identifiers and whether incomplete codes require index or source-listing lookup. */
+type RowIdentitySet = {
+  codes: Set<string>;
+  names: Set<string>;
+  emptyCodeNames: Set<string>;
+  maybeIso2: boolean;
+  maybeIso3: boolean;
+  maybeByName: boolean;
+};
+
+/** Collect direct codes, normalized names, and code-completeness flags across observations. */
+function collectRowIdentities(rows: readonly Observation[]): RowIdentitySet {
+  const codes = new Set<string>();
+  const names = new Set<string>();
+  const emptyCodeNames = new Set<string>();
+  let maybeIso2 = false;
+  let maybeIso3 = false;
+  let maybeByName = false;
+  for (const row of rows) {
+    const iso3 = row.countryiso3code?.toUpperCase() ?? '';
+    const code = row.country?.id?.toUpperCase() ?? '';
+    const name = compactCountryName(row.country?.value ?? '');
+    if (iso3) codes.add(iso3);
+    if (code) codes.add(code);
+    if (name) names.add(name);
+    if (!iso3 && !code) {
+      if (name) emptyCodeNames.add(name);
+      maybeIso2 = true;
+      maybeIso3 = true;
+      maybeByName = true;
+    } else if (!iso3) {
+      maybeIso2 = true;
+      if (code.length !== 3) {
+        maybeIso3 = true;
+        maybeByName = true;
+      }
+    } else if (code.length !== 2) {
+      maybeIso2 = true;
+    }
+  }
+  return { codes, names, emptyCodeNames, maybeIso2, maybeIso3, maybeByName };
+}
+
+/** True when `code` could match an incomplete row in `set` once the country index loads. */
+function mightMatchIndex(code: string, set: RowIdentitySet): boolean {
+  return (
+    set.maybeByName || (code.length === 2 && set.maybeIso2) || (code.length === 3 && set.maybeIso3)
+  );
+}
+
+/** Match a requested code against `set` by direct code, country-index alias/name, or source listing name. */
+function matchesRowSet(
+  code: string,
+  set: RowIdentitySet,
+  index: CountryIndex | undefined,
+  sourceNamesByCode: ReadonlyMap<string, string> | undefined,
+): boolean {
+  const upper = code.toUpperCase();
+  if (set.codes.has(upper)) return true;
+  const entity = index?.entities.get(upper);
+  if (entity) {
+    if (set.codes.has(entity.id.toUpperCase()) || set.codes.has(entity.iso2.toUpperCase())) {
+      return true;
+    }
+    const entityName = compactCountryName(entity.name);
+    if (entityName && set.names.has(entityName)) return true;
+    const sourceNameByIso3 = sourceNamesByCode?.get(entity.id.toUpperCase());
+    if (sourceNameByIso3 && set.names.has(sourceNameByIso3)) return true;
+  }
+  const sourceName = sourceNamesByCode?.get(upper);
+  return Boolean(sourceName && set.names.has(sourceName));
+}
+
+/** True when `set` contains an empty-code row whose name no requested code matched through `/v2/country`. */
+function hasUnmatchedEmptyCodeRow(
+  set: RowIdentitySet,
+  requestedCodes: readonly string[],
+  index: CountryIndex | undefined,
+): boolean {
+  if (set.emptyCodeNames.size === 0) return false;
+  const matchedByIndex = new Set<string>();
+  if (index) {
+    for (const code of requestedCodes) {
+      const entity = index.entities.get(code.toUpperCase());
+      if (!entity) continue;
+      const name = compactCountryName(entity.name);
+      if (name) matchedByIndex.add(name);
+    }
+  }
+  for (const name of set.emptyCodeNames) {
+    if (!matchedByIndex.has(name)) return true;
+  }
+  return false;
+}
+
+/** One entity of the country listing: both identifiers, its trimmed name, and whether it is an aggregate. */
+export type CountryEntity = { id: string; iso2: string; name: string; isAggregate: boolean };
+
+/** Every entity in the country listing, by either identifier, plus aggregates and non-aggregate name indexes. */
 type CountryIndex = {
   aggregateCodes: Set<string>;
   entities: Map<string, CountryEntity>;
+  nonAggregates: CountryEntity[];
+  nonAggregatesByCompact: Map<string, CountryEntity>;
+};
+
+/** Per-indicator missing economies on a multi-indicator read where an economy has rows in other indicators. */
+export type MissingIndicatorCoverage = {
+  indicatorId: string;
+  missingCountries?: string[];
+  missingLatestCodes?: string[];
 };
 
 /** Options for {@link WorldBankApiService.getData}. */
 type GetDataOptions = {
   sourceId?: string;
   indicatorId: string;
+  /** Deduplicated indicator IDs in requested order; defaults to splitting `indicatorId`. */
+  indicatorIds?: string[];
   countries: string | string[];
   dateRange?: string;
   /** The N most recent periods holding a value for any requested country. */
@@ -768,11 +1275,18 @@ type GetDataOptions = {
   /** Each requested country's N most recent periods holding a value. */
   mrnev?: number;
   /**
-   * The period form to return: the form `mrv` and `mrnev` select within, or with
-   * neither, the whole series at that form. Absent, a selection is annual unless
-   * the series has no annual periods, and a read keeps every form upstream returns.
+   * The period form to return: the form `mrv` and `mrnev` select within, a
+   * matching or finer form paired with `date_range`, or with neither, the whole
+   * series at that form. Absent, a selection is annual unless the series has no
+   * annual periods, and a read keeps every form upstream returns.
    */
   frequency?: PeriodForm;
+  /**
+   * True when `frequency` was strictly finer than the caller's original
+   * `date_range`: filters rows strictly to `frequency` and skips cross-form
+   * singleton recovery instead of falling back to another period form.
+   */
+  strictFrequency?: boolean;
   /** A value of the serving source's extra dimension; applies to source-scoped data only. */
   dimensionValue?: string;
   page: number;
@@ -785,6 +1299,8 @@ export type DataResult = {
   sourceId?: string;
   data: DataPoint[];
   indicator: { id: string; name: string };
+  /** All queried indicators in requested order (always length >= 1). */
+  indicators: Array<{ id: string; name: string }>;
   total: number;
   page: number;
   pages: number;
@@ -798,9 +1314,13 @@ export type DataResult = {
   sourceScoped?: SourceScopedDisclosure;
   /** Valid codes the serving source publishes no data for, left out of the request. */
   uncoveredCountries?: string[];
-  /** Requested codes with no row in the complete latest-value selection. */
+  /** Requested codes with no row in the complete result (or absent from the serving source on multi-page no-date reads). */
+  missingCountries?: string[];
+  /** Requested codes that had rows in the series, all null, so `mrnev` selected none. */
   missingLatestCodes?: string[];
-  /** Unmatched requested codes that could alias a selected row when its index was unavailable. */
+  /** Per-indicator gaps for multi-indicator reads when an economy (or `all`) has rows elsewhere. */
+  missingByIndicator?: MissingIndicatorCoverage[];
+  /** Unmatched requested codes that could alias a returned row when its index was unavailable. */
   unresolvedLatestCodes?: string[];
   /** The serving source's last update date (`2026-07-13`); absent when its envelope carries none. */
   lastUpdated?: string;
@@ -812,6 +1332,8 @@ export type DataResult = {
   periodForms?: PeriodForm[];
   /** True when the result holds rows and every one of them, on every page, is null. */
   allNull?: boolean;
+  /** Caller-supplied country names resolved to canonical ISO3 codes for this query. */
+  resolvedCountries?: ResolvedCountryName[];
 };
 
 /** The latest-value selection `mrv` or `mrnev` asks for, if either does. */
@@ -942,13 +1464,17 @@ export class WorldBankApiService {
   private fetchWithRetry<T>(
     url: string,
     ctx: Context,
-    { loadAttemptMs = REQUEST_TIMEOUT_MS, expectedStatuses }: FetchOptions = {},
+    { loadAttemptMs = REQUEST_TIMEOUT_MS, expectedStatuses, maxRetries }: FetchOptions = {},
   ): Promise<T> {
     return retryWithinCallDeadline(
       ctx,
       'indicators',
       (attempt) => this.fetchJson<T>(url, ctx, attempt, expectedStatuses),
-      { attemptTimeoutMs: loadAttemptMs, baseDelayMs: 1000 },
+      {
+        attemptTimeoutMs: loadAttemptMs,
+        baseDelayMs: 1000,
+        ...(maxRetries !== undefined && { maxRetries }),
+      },
     );
   }
 
@@ -962,9 +1488,11 @@ export class WorldBankApiService {
   private async fetchLookup<T>(
     url: string,
     ctx: Context,
+    fetchOpts?: FetchOptions,
   ): Promise<WbEnvelope<T> | WbErrorEnvelope> {
     try {
       return await this.fetchWithRetry<WbEnvelope<T> | WbErrorEnvelope>(url, ctx, {
+        ...fetchOpts,
         expectedStatuses: [404],
       });
     } catch (err) {
@@ -1164,7 +1692,110 @@ export class WorldBankApiService {
     };
   }
 
-  async getIndicator(indicatorId: string, ctx: Context): Promise<IndicatorDetail> {
+  /**
+   * Fetch series-level metadata from `/v2/sources/{source}/series/{id}/metadata`
+   * per call (never cached in `referenceCache`), bounded by a 5 s timeout inside
+   * the call deadline. XML `id="160"` is unpublished metadata (no notice); any
+   * transport, HTTP, timeout, or parse error degrades to catalog defaults with a
+   * notice while caller cancellation rethrows untouched.
+   */
+  private async fetchSeriesMetadata(
+    sourceId: string,
+    indicatorId: string,
+    includeMethodology: boolean,
+    ctx: Context,
+  ): Promise<SeriesMetadataResult> {
+    const url = this.buildUrl(
+      `/sources/${encodeURIComponent(sourceId)}/series/${encodeURIComponent(indicatorId)}/metadata`,
+    );
+    ctx.log.debug('Fetching series metadata', { sourceId, indicatorId, url });
+
+    try {
+      const body = await this.withOptionalTimeout(
+        ctx,
+        SERIES_METADATA_TIMEOUT_MS,
+        'Series metadata lookup timed out.',
+        (optCtx, timeoutMs) =>
+          this.fetchJson<RawSeriesMetadata | WbErrorEnvelope>(url, optCtx, {
+            signal: optCtx.signal,
+            timeoutMs,
+          }),
+      );
+      if (body === undefined) {
+        return { ...EMPTY_SERIES_METADATA, notice: seriesMetadataNotice(includeMethodology) };
+      }
+
+      if (isWbErrorEnvelope(body)) {
+        const envelope = (Array.isArray(body) ? body[0] : body) as WbErrorEnvelope;
+        if (envelope.message.some((m) => m.id === '160')) return EMPTY_SERIES_METADATA;
+        ctx.log.warning('Unexpected error envelope from series metadata endpoint', {
+          sourceId,
+          indicatorId,
+          message: envelope.message,
+        });
+        return { ...EMPTY_SERIES_METADATA, notice: seriesMetadataNotice(includeMethodology) };
+      }
+
+      if (typeof body !== 'object' || body === null || !Array.isArray(body.source)) {
+        ctx.log.warning('Unexpected shape from series metadata endpoint', {
+          sourceId,
+          indicatorId,
+        });
+        return { ...EMPTY_SERIES_METADATA, notice: seriesMetadataNotice(includeMethodology) };
+      }
+
+      const metatypes = body.source[0]?.concept?.[0]?.variable?.[0]?.metatype;
+      if (metatypes !== undefined && !Array.isArray(metatypes)) {
+        ctx.log.warning('Unexpected metatype shape from series metadata endpoint', {
+          sourceId,
+          indicatorId,
+        });
+        return { ...EMPTY_SERIES_METADATA, notice: seriesMetadataNotice(includeMethodology) };
+      }
+
+      const fields = new Map<string, string>();
+      for (const entry of metatypes ?? []) {
+        if (typeof entry.id === 'string' && typeof entry.value === 'string') {
+          const trimmed = entry.value.trim();
+          if (trimmed) fields.set(entry.id, trimmed);
+        }
+      }
+
+      const readLong = (id: string): string | null => {
+        if (!includeMethodology) return null;
+        const raw = fields.get(id);
+        if (!raw) return null;
+        const cleaned = plainProse(raw).trim();
+        return cleaned || null;
+      };
+
+      const unit = fields.get('Unitofmeasure');
+      return {
+        ...(unit !== undefined && { unit }),
+        aggregationMethod: fields.get('Aggregationmethod') ?? null,
+        periodicity: fields.get('Periodicity') ?? null,
+        referencePeriod: fields.get('Referenceperiod') ?? null,
+        license: fields.get('License_Type') ?? null,
+        methodology: readLong('Statisticalconceptandmethodology'),
+        limitations: readLong('Limitationsandexceptions'),
+        otherNotes: readLong('Othernotes'),
+      };
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      ctx.log.warning('Series metadata fetch failed; returning catalog record', {
+        sourceId,
+        indicatorId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { ...EMPTY_SERIES_METADATA, notice: seriesMetadataNotice(includeMethodology) };
+    }
+  }
+
+  async getIndicator(
+    indicatorId: string,
+    ctx: Context,
+    opts?: { includeMethodology?: boolean },
+  ): Promise<IndicatorDetail> {
     ctx = withCallDeadline(ctx);
     const url = this.buildUrl(`/indicator/${encodeURIComponent(indicatorId)}`);
     ctx.log.debug('Fetching indicator', { indicatorId, url });
@@ -1198,7 +1829,27 @@ export class WorldBankApiService {
     // An ID published under both a live and an archived source resolves to two
     // rows here, in upstream's arbitrary order. Same tie-break as the catalog
     // search, so both report the same source for the same ID.
-    return items.map(normalizeIndicatorDetail).reduce(preferredRow);
+    const base = items.map(normalizeIndicatorDetail).reduce(preferredRow);
+    if (!base.sourceId) return base;
+
+    const meta = await this.fetchSeriesMetadata(
+      base.sourceId,
+      base.id || indicatorId,
+      opts?.includeMethodology ?? false,
+      ctx,
+    );
+    return {
+      ...base,
+      unit: meta.unit ?? base.unit,
+      aggregationMethod: meta.aggregationMethod,
+      periodicity: meta.periodicity,
+      referencePeriod: meta.referencePeriod,
+      license: meta.license,
+      methodology: meta.methodology,
+      limitations: meta.limitations,
+      otherNotes: meta.otherNotes,
+      ...(meta.notice !== undefined && { metadataNotice: meta.notice }),
+    };
   }
 
   /**
@@ -1218,6 +1869,120 @@ export class WorldBankApiService {
 
     const [, items] = data as WbEnvelope<RawIndicator>;
     return (items ?? []).map(normalizeIndicator);
+  }
+
+  /**
+   * Resolve a list of >1 indicator IDs against the catalog to find a single
+   * preferred common source (`WDI` > other live > archive > lower source ID).
+   * Reuses a warm `indicator-catalog` cache when available; otherwise fetches
+   * each ID with bounded concurrency. Fails pre-data-request if any ID is
+   * unknown or if the IDs share no common source.
+   */
+  private async resolveMultiIndicatorSource(
+    indicatorIds: readonly string[],
+    ctx: Context,
+  ): Promise<{
+    sourceId: string;
+    sourceName: string;
+    indicators: Array<{ id: string; name: string }>;
+  }> {
+    const cachedCatalog = this.referenceCache.get('indicator-catalog');
+    const rowsById = new Map<string, Indicator[]>();
+
+    if (cachedCatalog && cachedCatalog.expiresAt > Date.now()) {
+      const catalog = cachedCatalog.value as Indicator[];
+      const wanted = new Set(indicatorIds.map((id) => id.toLowerCase()));
+      const byLower = new Map<string, Indicator[]>();
+      for (const row of catalog) {
+        const key = row.id.toLowerCase();
+        if (!wanted.has(key)) continue;
+        const bucket = byLower.get(key);
+        if (bucket) bucket.push(row);
+        else byLower.set(key, [row]);
+      }
+      for (const id of indicatorIds) {
+        rowsById.set(id, byLower.get(id.toLowerCase()) ?? []);
+      }
+    } else {
+      const looked = await mapWithConcurrency(
+        indicatorIds,
+        MULTI_INDICATOR_LOOKUP_CONCURRENCY,
+        (id) => this.lookupCatalogRows(id, ctx),
+      );
+      for (let i = 0; i < indicatorIds.length; i++) {
+        rowsById.set(indicatorIds[i] as string, looked[i] ?? []);
+      }
+    }
+
+    const unknownIndicatorIds = indicatorIds.filter((id) => (rowsById.get(id)?.length ?? 0) === 0);
+    if (unknownIndicatorIds.length > 0) {
+      const formatted = unknownIndicatorIds.map((id) => `"${id}"`).join(', ');
+      throw notFound(
+        `Indicator(s) ${formatted} not found. Use worldbank_search_indicators to find valid IDs.`,
+        {
+          reason: 'indicator_not_found',
+          indicatorId: indicatorIds.join(';'),
+          unknownIndicatorIds,
+        },
+      );
+    }
+
+    // Intersect available sources across all requested IDs.
+    let commonSources: Map<string, string> | undefined;
+    for (const id of indicatorIds) {
+      const idSources = new Map<string, string>();
+      for (const row of rowsById.get(id) ?? []) {
+        if (row.sourceId) idSources.set(row.sourceId, row.sourceName);
+      }
+      if (commonSources === undefined) {
+        commonSources = idSources;
+      } else {
+        for (const sid of [...commonSources.keys()]) {
+          if (!idSources.has(sid)) commonSources.delete(sid);
+        }
+      }
+    }
+
+    const shared = [...(commonSources?.entries() ?? [])].map(([sourceId, sourceName]) => ({
+      sourceId,
+      sourceName,
+    }));
+    if (shared.length === 0) {
+      const breakdown = indicatorIds.map((id) => {
+        const rows = rowsById.get(id) ?? [];
+        const uniqueSources = [
+          ...new Map(rows.map((r) => [r.sourceId, r.sourceName || r.sourceId])).entries(),
+        ];
+        const formattedSources = uniqueSources
+          .map(([sid, sname]) => `${sname} (source ${sid})`)
+          .join(', ');
+        return `${id}: ${formattedSources || 'no source'}`;
+      });
+      throw validationError(
+        `Indicators share no common World Bank source and cannot be read in one call: ${breakdown.join('; ')}. Group indicators by source or query them in separate calls.`,
+        {
+          reason: 'multiple_sources',
+          indicatorId: indicatorIds.join(';'),
+          sourcesByIndicator: Object.fromEntries(
+            indicatorIds.map((id) => [
+              id,
+              (rowsById.get(id) ?? []).map((r) => ({
+                sourceId: r.sourceId,
+                sourceName: r.sourceName,
+              })),
+            ]),
+          ),
+        },
+      );
+    }
+
+    const chosen = shared.reduce(preferredCommonSource);
+    const indicators = indicatorIds.map((id) => {
+      const rows = rowsById.get(id) ?? [];
+      const row = rows.find((r) => r.sourceId === chosen.sourceId) ?? rows[0];
+      return { id: row?.id || id, name: row?.name ?? '' };
+    });
+    return { sourceId: chosen.sourceId, sourceName: chosen.sourceName, indicators };
   }
 
   /**
@@ -1427,10 +2192,51 @@ export class WorldBankApiService {
     opts: GetDataOptions,
     detail: string,
     ctx: Context,
+    preResolvedCountries: readonly ResolvedCountryName[] = [],
   ): Promise<DataResult> {
     const { indicatorId, countries, dateRange, dimensionValue, frequency, page, perPage } = opts;
+    const requestedIds = opts.indicatorIds?.length ? opts.indicatorIds : [indicatorId];
+    const isMulti = requestedIds.length > 1;
     let catalogRows: Indicator[];
-    if (opts.sourceId !== undefined) {
+    let resolvedIndicators: Array<{ id: string; name: string }>;
+
+    if (opts.sourceId !== undefined && isMulti) {
+      const selectedLayout = await this.selectedSource(opts.sourceId, ctx);
+      const sourceSeries = await this.sourceValues(opts.sourceId, 'series', ctx);
+      const byLower = new Map(sourceSeries.map((entry) => [entry.id.toLowerCase(), entry]));
+      const unknownIndicatorIds: string[] = [];
+      resolvedIndicators = [];
+      for (const id of requestedIds) {
+        const entry = byLower.get(id.toLowerCase());
+        if (entry) resolvedIndicators.push({ id: entry.id, name: entry.label });
+        else unknownIndicatorIds.push(id);
+      }
+      if (unknownIndicatorIds.length > 0) {
+        const formatted = unknownIndicatorIds.map((id) => `"${id}"`).join(', ');
+        throw notFound(
+          `Indicator(s) ${formatted} not listed in source ${opts.sourceId}. Use worldbank_search_indicators with source_id="${opts.sourceId}" to find valid IDs.`,
+          {
+            reason: 'indicator_not_found',
+            indicatorId,
+            unknownIndicatorIds,
+            sourceId: opts.sourceId,
+          },
+        );
+      }
+      const [firstIndicator] = resolvedIndicators;
+      catalogRows = firstIndicator
+        ? [
+            {
+              id: firstIndicator.id,
+              name: firstIndicator.name,
+              sourceId: opts.sourceId,
+              sourceName: selectedLayout.sourceName,
+              sourceNote: '',
+              topics: [],
+            },
+          ]
+        : [];
+    } else if (opts.sourceId !== undefined) {
       await this.selectedSource(opts.sourceId, ctx);
       const body = await this.readAllPages<RawIndicator>(
         `/source/${encodeURIComponent(opts.sourceId)}/indicator/${encodeURIComponent(indicatorId)}`,
@@ -1447,13 +2253,17 @@ export class WorldBankApiService {
                 item.source?.id === opts.sourceId,
             )
             .map(normalizeIndicator);
-      if (catalogRows.length === 0)
+      const [firstRow] = catalogRows;
+      if (!firstRow)
         throw notFound(
           `Indicator "${indicatorId}" is not listed in source ${opts.sourceId}. Use worldbank_search_indicators with source_id="${opts.sourceId}" to find valid IDs.`,
           { reason: 'indicator_not_found', indicatorId, sourceId: opts.sourceId },
         );
+      resolvedIndicators = [{ id: firstRow.id, name: firstRow.name }];
     } else {
       catalogRows = await this.lookupCatalogRows(indicatorId, ctx);
+      const [firstRow] = catalogRows;
+      resolvedIndicators = firstRow ? [{ id: firstRow.id, name: firstRow.name }] : [];
     }
     if (catalogRows.length === 0)
       throw this.indicatorNotQueryable(indicatorId, catalogRows, detail);
@@ -1465,39 +2275,8 @@ export class WorldBankApiService {
       detail,
       ctx,
     );
+    if (!isMulti) resolvedIndicators = [{ id: row.id, name: row.name }];
     const { sourceId } = layout;
-
-    const [index, sourceCountries, timeTokens] = await Promise.all([
-      this.loadCountryIndex(ctx),
-      this.sourceValues(sourceId, 'country', ctx),
-      this.sourceValues(sourceId, 'time', ctx),
-    ]);
-
-    // ── Countries: source IDs retain their canonical spelling, including opaque geography IDs ──
-    const codes = Array.isArray(countries) ? countries : countries.split(';');
-    const isAll = codes.length === 1 && codes[0]?.toLowerCase() === 'all';
-    const listed = new Map(sourceCountries.map((c) => [c.id.toUpperCase(), c.id]));
-    const resolvedCodes = new Map<string, string>();
-    const uncovered: string[] = [];
-    const invalid: string[] = [];
-    if (!isAll) {
-      for (const code of codes) {
-        const upper = code.toUpperCase();
-        const entityId = listed.get(upper) ?? index.entities.get(upper)?.id;
-        const canonical = entityId && listed.get(entityId.toUpperCase());
-        if (canonical) {
-          resolvedCodes.set(code, canonical);
-        } else if (entityId && opts.sourceId === undefined) uncovered.push(code);
-        else invalid.push(code);
-      }
-    }
-    if (invalid.length > 0) {
-      throw notFound(
-        `Country code(s) "${invalid.join(';')}" not valid. Use worldbank_list_countries to browse valid codes.`,
-        { reason: 'country_not_found', countryCodes: invalid.join(';'), indicatorId },
-      );
-    }
-    const countryIds = [...new Set(resolvedCodes.values())];
 
     // ── Dimension value ──
     const concept = layout.dimension;
@@ -1508,24 +2287,111 @@ export class WorldBankApiService {
       pinned = requested;
     } else if (concept) {
       const choice = defaultSelection(concept, values);
+      if (isMulti && choice.selection === 'resolve_version') {
+        const recent = values.slice(-VERSION_SAMPLE_SIZE).reverse();
+        const recentPairs = recent.map((v) => `${v.id} "${v.label}"`).join(', ');
+        const recentIds = recent.map((v) => v.id);
+        throw validationError(
+          `dimension_value is required when querying multiple indicators from ${layout.sourceName} (source ${sourceId}), because each series can have a different newest ${concept} with data. Recent ${concept} values: ${recentPairs}.`,
+          {
+            reason: 'dimension_value_required',
+            indicatorId,
+            sourceId,
+            concept,
+            recentValues: recent.map((v) => ({ ...v })),
+          },
+          { literals: recentIds },
+        );
+      }
       selection = choice.selection;
       if ('value' in choice) pinned = choice.value;
     }
 
+    const [index, sourceCountries, timeTokens] = await Promise.all([
+      this.loadCountryIndex(ctx),
+      this.sourceValues(sourceId, 'country', ctx),
+      this.sourceValues(sourceId, 'time', ctx),
+    ]);
+
+    // ── Countries: source IDs retain their canonical spelling, including opaque geography IDs ──
+    const codes = Array.isArray(countries) ? countries : splitCountryCodes(countries);
+    const isAll = codes.length === 1 && codes[0]?.toLowerCase() === 'all';
+    const listed = new Map(sourceCountries.map((c) => [c.id.toUpperCase(), c.id]));
+    const resolvedCodes = new Map<string, string>();
+    const resolvedNames: ResolvedCountryName[] = [...preResolvedCountries];
+    const uncovered: string[] = [];
+    const invalid: string[] = [];
+    if (!isAll) {
+      for (const code of codes) {
+        const upper = code.toUpperCase();
+        const directSourceId = listed.get(upper);
+        if (directSourceId) {
+          resolvedCodes.set(code, directSourceId);
+          continue;
+        }
+        const indexedEntity = index.entities.get(upper);
+        if (indexedEntity) {
+          const canonical = listed.get(indexedEntity.id.toUpperCase());
+          if (canonical) resolvedCodes.set(code, canonical);
+          else uncovered.push(code);
+          continue;
+        }
+        const matchedCode =
+          index.nonAggregatesByCompact.get(compactCountryName(code))?.id ??
+          lookupCountryAlias(code);
+        if (matchedCode) {
+          resolvedNames.push({ input: code, code: matchedCode });
+          const canonical = listed.get(matchedCode.toUpperCase());
+          if (canonical) resolvedCodes.set(matchedCode, canonical);
+          else uncovered.push(matchedCode);
+          continue;
+        }
+        invalid.push(code);
+      }
+    }
+    const uniqueUncovered = dedupeCodes(uncovered);
+    if (invalid.length > 0) {
+      const allCandidates = findCountryCandidates(invalid, index);
+      const candidates =
+        opts.sourceId !== undefined
+          ? allCandidates.filter((c) => listed.has(c.id.toUpperCase()))
+          : allCandidates;
+      throw notFound(formatCountryNotFoundMessage(invalid.join(';'), candidates), {
+        reason: 'country_not_found',
+        countryCodes: invalid.join(';'),
+        indicatorId,
+        ...(candidates.length > 0 && { candidates }),
+      });
+    }
+    const countryIds = [...new Set(resolvedCodes.values())];
+
     // ── Periods: explicit tokens, since the API has no range syntax ──
-    const window = parseDateWindow(dateRange);
+    const resolvedDate =
+      dateRange && frequency ? resolveDateRangeFrequency(dateRange, frequency) : undefined;
+    const effectiveDateRange = resolvedDate?.kind === 'finer' ? resolvedDate.dateRange : dateRange;
+    const strictFrequency = Boolean(opts.strictFrequency) || resolvedDate?.kind === 'finer';
+    const window = parseDateWindow(effectiveDateRange);
+    const sourceForms = formsOf(timeTokens.map((token) => periodFromToken(token.id)));
+    const enforceForm =
+      frequency !== undefined &&
+      (window === undefined || strictFrequency || sourceForms.length > 1);
     const periodTokens = timeTokens.filter((token) => {
       const period = periodFromToken(token.id);
-      if (frequency && periodForm(period) !== frequency) return false;
+      if (enforceForm && periodForm(period) !== frequency) return false;
       return !window || (monthSpan(period) !== undefined && isWithinWindow(period, window));
     });
 
     const countryCount = isAll ? sourceCountries.length : countryIds.length;
+    const indicatorCount = resolvedIndicators.length;
     const valueCount = concept && !pinned ? Math.max(values.length, 1) : 1;
-    const estimatedRows = countryCount * periodTokens.length * valueCount;
+    const estimatedRows = countryCount * indicatorCount * periodTokens.length * valueCount;
     if (estimatedRows > SOURCE_SCOPE_ROW_LIMIT) {
+      const subject = isMulti
+        ? `${indicatorCount} indicators (${sampleIds(resolvedIndicators.map((i) => i.id))})`
+        : `"${row.id}"`;
       throw validationError(
-        `Querying "${row.id}" from ${layout.sourceName} for ${countryCount} countries × ${periodTokens.length} periods` +
+        `Querying ${subject} from ${layout.sourceName} for ${countryCount} countries` +
+          `${indicatorCount > 1 ? ` × ${indicatorCount} indicators` : ''} × ${periodTokens.length} periods` +
           `${valueCount > 1 ? ` × ${valueCount} ${concept} values` : ''} would read ${estimatedRows.toLocaleString('en')} rows, ` +
           `over the ${SOURCE_SCOPE_ROW_LIMIT.toLocaleString('en')}-row limit for one source-scoped request.`,
         { reason: 'source_scope_too_large', indicatorId, sourceId, estimatedRows },
@@ -1535,8 +2401,9 @@ export class WorldBankApiService {
     // A scope that selects no country or no period has no rows to request.
     let rows: ScopedRow[] = [];
     let lastUpdated: string | undefined;
+    const seriesSegment = resolvedIndicators.map((ind) => ind.id).join(';');
     if ((isAll || countryIds.length > 0) && periodTokens.length > 0) {
-      let path = `/sources/${encodeURIComponent(sourceId)}/country/${encodeURIComponent(isAll ? 'all' : countryIds.join(';'))}/series/${encodeURIComponent(row.id)}`;
+      let path = `/sources/${encodeURIComponent(sourceId)}/country/${encodeURIComponent(isAll ? 'all' : countryIds.join(';'))}/series/${encodeURIComponent(seriesSegment)}`;
       if (periodTokens.length < timeTokens.length) {
         path += `/time/${encodeURIComponent(periodTokens.map((t) => t.id).join(';'))}`;
       }
@@ -1561,37 +2428,123 @@ export class WorldBankApiService {
       rows = rows.filter((r) => r.dimension?.id.toLowerCase() === pinned?.id.toLowerCase());
     }
     const latest = latestSelection(opts);
-    let missingLatestCodes: string[] | undefined;
+    const presentRows = rows;
+    const presentIds = new Set(presentRows.map((r) => r.countryId.toUpperCase()));
     if (latest) {
-      const form = frequency ?? selectionForm(rows.map((r) => r.period));
-      rows = selectLatest(rows, latest, form, SCOPED_ROW_READER).rows;
-      if (latest.mode === 'mrnev' && !isAll) {
-        const selected = new Set(rows.map((r) => r.countryId.toUpperCase()));
-        missingLatestCodes = [...resolvedCodes]
-          .filter(([, canonical]) => !selected.has(canonical.toUpperCase()))
-          .map(([code]) => code);
+      if (isMulti) {
+        rows = selectLatestByGroup(
+          rows,
+          latest,
+          frequency,
+          SCOPED_ROW_READER,
+          (r) => (r.indicatorId ?? '').toLowerCase(),
+          resolvedIndicators.map((ind) => ind.id.toLowerCase()),
+        ).rows;
+      } else {
+        const form = frequency ?? selectionForm(rows.map((r) => r.period));
+        rows = selectLatest(rows, latest, form, SCOPED_ROW_READER).rows;
       }
     }
-    rows = sortRows(rows, values);
+    let missingCountries: string[] | undefined;
+    let missingLatestCodes: string[] | undefined;
+    let missingByIndicator: MissingIndicatorCoverage[] | undefined;
+    if (!isAll && resolvedCodes.size > 0) {
+      const selectedIds = new Set(rows.map((r) => r.countryId.toUpperCase()));
+      const noRow: string[] = [];
+      const nullOnly: string[] = [];
+      for (const [callerCode, canonical] of resolvedCodes) {
+        const key = canonical.toUpperCase();
+        if (selectedIds.has(key)) continue;
+        if (latest?.mode === 'mrnev' && presentIds.has(key)) nullOnly.push(callerCode);
+        else noRow.push(callerCode);
+      }
+      const uniqueNoRow = dedupeCodes(noRow);
+      const uniqueNullOnly = dedupeCodes(nullOnly);
+      if (uniqueNoRow.length > 0) missingCountries = uniqueNoRow;
+      if (uniqueNullOnly.length > 0) missingLatestCodes = uniqueNullOnly;
+
+      if (isMulti) {
+        const wholeMissing = new Set(
+          [...uniqueNoRow, ...uniqueNullOnly].map((code) => code.toUpperCase()),
+        );
+        const byIndRows = Map.groupBy(rows, (r) => (r.indicatorId ?? '').toLowerCase());
+        const byIndPresent = Map.groupBy(presentRows, (r) => (r.indicatorId ?? '').toLowerCase());
+        const perInd: MissingIndicatorCoverage[] = [];
+        for (const ind of resolvedIndicators) {
+          const indKey = ind.id.toLowerCase();
+          const indSelectedIds = new Set(
+            (byIndRows.get(indKey) ?? []).map((r) => r.countryId.toUpperCase()),
+          );
+          const indPresentIds = new Set(
+            (byIndPresent.get(indKey) ?? []).map((r) => r.countryId.toUpperCase()),
+          );
+          const indNoRow: string[] = [];
+          const indNullOnly: string[] = [];
+          for (const [callerCode, canonical] of resolvedCodes) {
+            if (wholeMissing.has(callerCode.toUpperCase())) continue;
+            const key = canonical.toUpperCase();
+            if (indSelectedIds.has(key)) continue;
+            if (latest?.mode === 'mrnev' && indPresentIds.has(key)) indNullOnly.push(callerCode);
+            else indNoRow.push(callerCode);
+          }
+          const uniqueIndNoRow = dedupeCodes(indNoRow);
+          const uniqueIndNullOnly = dedupeCodes(indNullOnly);
+          if (uniqueIndNoRow.length > 0 || uniqueIndNullOnly.length > 0) {
+            perInd.push({
+              indicatorId: ind.id,
+              ...(uniqueIndNoRow.length > 0 && { missingCountries: uniqueIndNoRow }),
+              ...(uniqueIndNullOnly.length > 0 && { missingLatestCodes: uniqueIndNullOnly }),
+            });
+          }
+        }
+        if (perInd.length > 0) missingByIndicator = perInd;
+      }
+    } else if (isAll && isMulti && rows.length > 0) {
+      const presentIndKeys = new Set(rows.map((r) => (r.indicatorId ?? '').toLowerCase()));
+      const emptyInds = resolvedIndicators
+        .filter((ind) => !presentIndKeys.has(ind.id.toLowerCase()))
+        .map((ind): MissingIndicatorCoverage => ({ indicatorId: ind.id }));
+      if (emptyInds.length > 0) missingByIndicator = emptyInds;
+    }
+
+    rows = sortRows(rows, values, isMulti ? resolvedIndicators.map((ind) => ind.id) : []);
 
     const start = (page - 1) * perPage;
     const data = rows.slice(start, start + perPage).map((r): DataPoint => {
       const entity = index.entities.get(r.countryId.toUpperCase());
+      const countryCode = entity?.iso2 || r.countryId;
+      const countryIso3 = opts.sourceId !== undefined && !entity ? '' : r.countryId;
       return {
-        countryCode: entity?.iso2 || r.countryId,
-        countryIso3: opts.sourceId !== undefined && !entity ? '' : r.countryId,
+        ...(isMulti && r.indicatorId && { indicatorId: r.indicatorId }),
+        countryCode,
+        countryIso3,
         countryName: r.countryName,
         date: r.period,
         value: r.value,
         obsStatus: '',
-        isAggregate: index.aggregateCodes.has(r.countryId),
+        isAggregate: isAggregateEntity(countryCode, countryIso3, index),
         ...(r.dimension && { dimension: r.dimension }),
       };
     });
 
+    const archivedClause = isArchivedSource(layout.sourceName)
+      ? ', and may be archived or superseded figures'
+      : '';
+    const obsStatusClause =
+      opts.sourceId !== undefined
+        ? 'The source-scoped API publishes no observation status (obsStatus is always empty, so forecasts are unmarked); omit source_id to read obsStatus (e.g. "F") where the standard endpoint serves this source.'
+        : 'The source-scoped API publishes no observation status (obsStatus is always empty, so forecasts are unmarked).';
+    const provenancePrefix =
+      opts.sourceId !== undefined
+        ? `These values come from the explicitly selected source's own dataset through the source-scoped data API${archivedClause}.`
+        : `Not from the standard World Bank data endpoint, which does not serve "${row.id}": these values come from this source's own dataset through the source-scoped data API${archivedClause}.`;
+
+    const primaryIndicator = resolvedIndicators[0] ?? { id: row.id, name: row.name };
+
     return {
       data,
-      indicator: { id: row.id, name: row.name },
+      indicator: primaryIndicator,
+      indicators: resolvedIndicators,
       total: rows.length,
       page,
       pages: Math.max(1, Math.ceil(rows.length / perPage)),
@@ -1606,17 +2559,16 @@ export class WorldBankApiService {
           concept && selection
             ? { concept, selection, id: pinned?.id ?? null, label: pinned?.label ?? null }
             : null,
-        note:
-          opts.sourceId !== undefined
-            ? `These values come from the explicitly selected source's own dataset through the source-scoped data API, and may be archived or superseded figures.`
-            : `Not from the standard World Bank data endpoint, which does not serve "${row.id}": these values come from this ` +
-              "source's own dataset through the source-scoped data API, and may be archived or superseded figures.",
+        note: `${provenancePrefix} ${obsStatusClause}`,
       },
-      uncoveredCountries: uncovered,
+      uncoveredCountries: uniqueUncovered,
+      ...(missingCountries?.length && { missingCountries }),
       ...(missingLatestCodes?.length && { missingLatestCodes }),
+      ...(missingByIndicator?.length && { missingByIndicator }),
       ...(lastUpdated && { lastUpdated }),
-      periodForms: formsOf(timeTokens.map((token) => periodFromToken(token.id))),
+      periodForms: sourceForms,
       allNull: rows.length > 0 && rows.every((r) => r.value === null),
+      ...(resolvedNames.length > 0 && { resolvedCountries: resolvedNames }),
     };
   }
 
@@ -1636,7 +2588,7 @@ export class WorldBankApiService {
       /** A `/v2/lendingType` id: `IBD`, `IDB`, `IDX`, or `LNX`. */
       lendingType?: string;
       includeAggregates: boolean;
-      /** Words every entry's id and name must contain, matched by {@link matchingEntries}. */
+      /** Words every entry's id and name must contain, matched by {@link matchingCountryEntries}. */
       filter?: string;
       page: number;
       perPage: number;
@@ -1665,7 +2617,10 @@ export class WorldBankApiService {
       const entities =
         filter === undefined
           ? listed
-          : matchingEntries(listed, filter, (entity) => `${entity.id} ${entity.label}`);
+          : matchingCountryEntries(listed, filter, (entity) => ({
+              id: entity.id,
+              name: entity.label,
+            }));
       const start = (page - 1) * perPage;
       return {
         countries: entities
@@ -1716,7 +2671,10 @@ export class WorldBankApiService {
       const countries =
         filter === undefined
           ? kept
-          : matchingEntries(kept, filter, (country) => `${country.id} ${country.name}`);
+          : matchingCountryEntries(kept, filter, (country) => ({
+              id: country.id,
+              name: country.name,
+            }));
       const start = (page - 1) * perPage;
       return {
         countries: countries.slice(start, start + perPage),
@@ -1796,18 +2754,34 @@ export class WorldBankApiService {
           'World Bank returned an error response for the country listing used to classify aggregates.',
         );
       });
-      const index: CountryIndex = { aggregateCodes: new Set(), entities: new Map() };
+      const index: CountryIndex = {
+        aggregateCodes: new Set(),
+        entities: new Map(),
+        nonAggregates: [],
+        nonAggregatesByCompact: new Map(),
+      };
+      const seenNonAgg = new Set<string>();
       for (const country of raw) {
+        const normalized = normalizeCountry(country);
         const entity: CountryEntity = {
-          id: country.id ?? '',
-          iso2: country.iso2Code ?? '',
-          isAggregate: normalizeCountry(country).isAggregate,
+          id: normalized.id,
+          iso2: normalized.iso2,
+          name: normalized.name,
+          isAggregate: normalized.isAggregate,
         };
         if (entity.id) index.entities.set(entity.id.toUpperCase(), entity);
         if (entity.iso2) index.entities.set(entity.iso2.toUpperCase(), entity);
-        if (!entity.isAggregate) continue;
-        if (entity.id) index.aggregateCodes.add(entity.id);
-        if (entity.iso2) index.aggregateCodes.add(entity.iso2);
+        if (entity.isAggregate) {
+          if (entity.id) index.aggregateCodes.add(entity.id);
+          if (entity.iso2) index.aggregateCodes.add(entity.iso2);
+          continue;
+        }
+        if (entity.id && !seenNonAgg.has(entity.id.toUpperCase())) {
+          seenNonAgg.add(entity.id.toUpperCase());
+          index.nonAggregates.push(entity);
+          const compact = compactCountryName(entity.name);
+          if (compact) index.nonAggregatesByCompact.set(compact, entity);
+        }
       }
       shared.log.debug('Country index loaded', { aggregates: index.aggregateCodes.size });
       return index;
@@ -1834,18 +2808,103 @@ export class WorldBankApiService {
    * upstream would accept. It places the blame and never decides it: when it
    * knows every code, or fails to load, every requested code is named.
    */
-  private async blamedCountryCodes(codes: string[], ctx: Context): Promise<string> {
+  private async blamedCountryCodes(
+    codes: string[],
+    ctx: Context,
+  ): Promise<{ countryCodes: string; candidates: CountryCandidate[] }> {
     try {
-      const { entities } = await this.loadCountryIndex(ctx);
-      const unknown = codes.filter((code) => !entities.has(code.toUpperCase()));
-      return (unknown.length > 0 ? unknown : codes).join(';');
+      const index = await this.loadCountryIndex(ctx);
+      const unknown = codes.filter((code) => !index.entities.has(code.toUpperCase()));
+      const blamed = unknown.length > 0 ? unknown : codes;
+      const candidates = unknown.length > 0 ? findCountryCandidates(unknown, index) : [];
+      return { countryCodes: blamed.join(';'), candidates };
     } catch (err) {
       if (ctx.signal.aborted) throw err;
       ctx.log.warning('Country index unavailable; naming every requested country code', {
         error: err instanceof Error ? err.message : String(err),
       });
-      return codes.join(';');
+      return { countryCodes: codes.join(';'), candidates: [] };
     }
+  }
+
+  /**
+   * Resolve caller-supplied country names or aliases on the standard data path
+   * before sending the upstream request. Pure code lists hitting no alias return
+   * immediately without loading `/v2/country` so the zero-extra-fetch fast path
+   * holds; non-code tokens and static aliases resolve against non-aggregate
+   * entries (exact compact name or static alias), and unresolved names fail
+   * `country_not_found` with words-in-name candidates when any exist.
+   */
+  private async resolveStandardCountryTokens(
+    codes: readonly string[],
+    indicatorId: string,
+    ctx: Context,
+  ): Promise<{ effectiveCodes: string[]; resolvedCountries: ResolvedCountryName[] }> {
+    const isNameCandidate = (token: string) =>
+      !isAllSelector(token) &&
+      !/[/%?]/.test(token) &&
+      (!COUNTRY_CODE.test(token) || lookupCountryAlias(token) !== undefined);
+    const needsResolution = codes.some(isNameCandidate);
+    if (!needsResolution) return { effectiveCodes: [...codes], resolvedCountries: [] };
+
+    const needsIndex = codes.some(
+      (token) =>
+        isNameCandidate(token) &&
+        !COUNTRY_CODE.test(token) &&
+        lookupCountryAlias(token) === undefined,
+    );
+    const index = needsIndex ? await this.loadCountryIndex(ctx) : undefined;
+
+    const effectiveCodes: string[] = [];
+    const resolvedCountries: ResolvedCountryName[] = [];
+    const unresolvedNames: string[] = [];
+
+    for (const token of codes) {
+      if (isAllSelector(token) || /[/%?]/.test(token)) {
+        effectiveCodes.push(token);
+        continue;
+      }
+      if (COUNTRY_CODE.test(token)) {
+        const alias = lookupCountryAlias(token);
+        if (alias !== undefined) {
+          effectiveCodes.push(alias);
+          resolvedCountries.push({ input: token, code: alias });
+        } else {
+          effectiveCodes.push(token);
+        }
+        continue;
+      }
+      const exactCode = index?.entities.get(token.toUpperCase());
+      if (exactCode) {
+        effectiveCodes.push(exactCode.id);
+        continue;
+      }
+      const compactMatch = index?.nonAggregatesByCompact.get(compactCountryName(token));
+      if (compactMatch) {
+        effectiveCodes.push(compactMatch.id);
+        resolvedCountries.push({ input: token, code: compactMatch.id });
+        continue;
+      }
+      const alias = lookupCountryAlias(token);
+      if (alias !== undefined) {
+        effectiveCodes.push(alias);
+        resolvedCountries.push({ input: token, code: alias });
+        continue;
+      }
+      unresolvedNames.push(token);
+    }
+
+    if (unresolvedNames.length > 0) {
+      const candidates = index ? findCountryCandidates(unresolvedNames, index) : [];
+      throw notFound(formatCountryNotFoundMessage(unresolvedNames.join(';'), candidates), {
+        reason: 'country_not_found',
+        countryCodes: unresolvedNames.join(';'),
+        indicatorId,
+        ...(candidates.length > 0 && { candidates }),
+      });
+    }
+
+    return { effectiveCodes, resolvedCountries };
   }
 
   /**
@@ -1877,15 +2936,28 @@ export class WorldBankApiService {
     date: string,
     perPage: number,
     ctx: Context,
+    sourceId?: string,
+    fetchOpts?: FetchOptions,
   ): Promise<SeriesRead | WbErrorEnvelope> {
     const items: Observation[] = [];
-    const countries: ObservationCountries = new Map();
+    const countries: IdValuePool<NonNullable<RawDataPoint['country']>> = new Map();
+    const indicators: IdValuePool<NonNullable<RawDataPoint['indicator']>> = new Map();
     let paging: WbPage | undefined;
     let indicator: RawDataPoint['indicator'];
     let page = 1;
     let pages: number | undefined;
     while (true) {
-      const next = await this.readSeriesPage(path, date, page, perPage, ctx, countries);
+      const next = await this.readSeriesPage(
+        path,
+        date,
+        page,
+        perPage,
+        ctx,
+        countries,
+        sourceId,
+        indicators,
+        fetchOpts,
+      );
       if (isWbErrorEnvelope(next)) return next;
       paging ??= next.paging;
       pages ??= standardPageCount(paging, next.items.length);
@@ -1903,34 +2975,174 @@ export class WorldBankApiService {
     page: number,
     perPage: number,
     ctx: Context,
-    countries?: ObservationCountries,
+    countries?: IdValuePool<NonNullable<RawDataPoint['country']>>,
+    sourceId?: string,
+    indicators?: IdValuePool<NonNullable<RawDataPoint['indicator']>>,
+    fetchOpts?: FetchOptions,
   ): Promise<SeriesRead | WbErrorEnvelope> {
-    const url = this.buildUrl(path, { date, page, per_page: perPage });
+    const url = this.buildUrl(path, {
+      date,
+      page,
+      per_page: perPage,
+      ...(sourceId !== undefined && { source: sourceId }),
+    });
     ctx.log.debug('Fetching upstream page', { url });
-    const body = await this.fetchLookup<RawDataPoint>(url, ctx);
+    const body = await this.fetchLookup<RawDataPoint>(url, ctx, fetchOpts);
     if (isWbErrorEnvelope(body)) return body;
     const [paging, items] = body;
     const indicator = items?.[0]?.indicator;
     const observations = items ?? [];
     for (const raw of observations) {
-      let country = raw.country;
-      if (country && countries) {
-        let names = countries.get(country.id);
-        if (!names) {
-          names = new Map();
-          countries.set(country.id, names);
-        }
-        const shared = names.get(country.value);
-        if (shared) country = shared;
-        else names.set(country.value, country);
-      }
-      if (country) raw.country = country;
+      if (raw.country && countries) raw.country = internIdValue(raw.country, countries);
+      if (raw.indicator && indicators) raw.indicator = internIdValue(raw.indicator, indicators);
       // Parsed rows belong to this read; compact them without allocating replacement rows.
-      delete raw.indicator;
       delete raw.unit;
       delete raw.decimal;
     }
     return { paging, items: observations, indicator };
+  }
+
+  /** Run an optional lookup within a bounded sub-timeout inside the call deadline. */
+  private async withOptionalTimeout<T>(
+    ctx: Context,
+    capMs: number,
+    timeoutMessage: string,
+    fn: (optCtx: Context, timeoutMs: number) => Promise<T>,
+  ): Promise<T | undefined> {
+    if (ctx.signal.aborted) {
+      throw ctx.signal.reason ?? new DOMException('Request aborted', 'AbortError');
+    }
+    const remaining = callDeadlineRemainingMs(ctx);
+    const timeoutMs = remaining !== undefined ? Math.min(capMs, remaining) : capMs;
+    if (timeoutMs <= 1) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(timeout(timeoutMessage)), timeoutMs);
+    const optCtx: Context = { ...ctx, signal: AbortSignal.any([ctx.signal, controller.signal]) };
+    try {
+      return await fn(optCtx, timeoutMs);
+    } catch (error) {
+      if (ctx.signal.aborted) throw error;
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? timeout(timeoutMessage);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Run an optional coverage lookup within a bounded sub-timeout inside the call deadline. */
+  private withOptionalCoverageTimeout<T>(
+    ctx: Context,
+    fn: (optCtx: Context, timeoutMs: number) => Promise<T>,
+  ): Promise<T | undefined> {
+    return this.withOptionalTimeout(
+      ctx,
+      OPTIONAL_COVERAGE_TIMEOUT_MS,
+      'Optional coverage lookup timed out.',
+      fn,
+    );
+  }
+
+  /**
+   * Optional cached lookup of `/v2/sources/{sourceId}/country` used only for
+   * post-data missing-economy disclosure and empty-code entity name matching.
+   * Reuses the `source/{sourceId}/country` reference cache entry when warm or
+   * in flight; on a cold miss it makes a single bounded attempt per page (no
+   * multi-second retry backoff) so an unavailable listing degrades quickly
+   * without blocking the response or spending the call deadline.
+   */
+  private fetchOptionalSourceCountries(
+    sourceId: string,
+    ctx: Context,
+  ): Promise<DimensionValue[] | undefined> {
+    const key = `source/${sourceId}/country`;
+    const cached = this.referenceCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      return Promise.resolve(cached.value as DimensionValue[]);
+    }
+
+    const inFlight = this.referenceInFlight.get(key) as Promise<DimensionValue[]> | undefined;
+    if (inFlight) {
+      return this.withOptionalCoverageTimeout(ctx, (optCtx) =>
+        awaitSharedLoad(inFlight, optCtx, 'indicators'),
+      );
+    }
+
+    return this.withOptionalCoverageTimeout(ctx, async (optCtx, timeoutMs) => {
+      const attempt: CallAttempt = { signal: optCtx.signal, timeoutMs };
+      const path = `/sources/${encodeURIComponent(sourceId)}/country`;
+      const firstUrl = this.buildUrl(path, { page: 1, per_page: BULK_PAGE_SIZE });
+      const first = await this.fetchJson<RawSourceListing | WbErrorEnvelope>(
+        firstUrl,
+        optCtx,
+        attempt,
+      );
+      if (isWbErrorEnvelope(first)) return;
+      const pages = Number(first.pages ?? 1);
+      const rest =
+        pages > 1
+          ? await Promise.all(
+              Array.from({ length: pages - 1 }, (_, i) =>
+                this.fetchJson<RawSourceListing | WbErrorEnvelope>(
+                  this.buildUrl(path, { page: i + 2, per_page: BULK_PAGE_SIZE }),
+                  optCtx,
+                  attempt,
+                ),
+              ),
+            )
+          : [];
+      const values = [first, ...rest].flatMap((body) =>
+        isWbErrorEnvelope(body) ? [] : (valuesFromListing(body) ?? []),
+      );
+      if (values.length > 0 && this.catalogCacheTtlMs > 0) {
+        this.referenceCache.set(key, {
+          value: values,
+          expiresAt: Date.now() + this.catalogCacheTtlMs,
+        });
+      }
+      return values;
+    });
+  }
+
+  /**
+   * Check requested codes against cached `/v2/sources/{sourceId}/country` on a
+   * multi-page or past-end no-date read without issuing an extra data read.
+   * Unavailable listings degrade cleanly by omitting the notice; caller
+   * cancellation always rethrows.
+   */
+  private async missingCodesFromSource(
+    codes: readonly string[],
+    sourceId: string | undefined,
+    index: CountryIndex | undefined,
+    ctx: Context,
+  ): Promise<Pick<DataResult, 'missingCountries'>> {
+    if (!sourceId || (codes.length === 1 && isAllSelector(codes[0] ?? ''))) return {};
+    const uniqueCodes = dedupeCodes(codes);
+    try {
+      const sourceCountries = await this.fetchOptionalSourceCountries(sourceId, ctx);
+      if (!sourceCountries || sourceCountries.length === 0) return {};
+      const listed = new Set(sourceCountries.map((c) => c.id.toUpperCase()));
+      const directMisses = uniqueCodes.filter((code) => !listed.has(code.toUpperCase()));
+      if (directMisses.length === 0) return {};
+      const resolvedIndex =
+        index ??
+        (await this.withOptionalCoverageTimeout(ctx, (optCtx) => this.loadCountryIndex(optCtx)));
+      if (!resolvedIndex) return {};
+      const missing = directMisses.filter((code) => {
+        const entity = resolvedIndex.entities.get(code.toUpperCase());
+        return !entity || !listed.has(entity.id.toUpperCase());
+      });
+      return missing.length > 0 ? { missingCountries: missing } : {};
+    } catch (error) {
+      if (ctx.signal.aborted) throw ctx.signal.reason ?? error;
+      if (!optionalReadUnavailable(error, ctx)) throw error;
+      ctx.log.warning(
+        'Source country listing unavailable; omitting missing-economy notice on multi-page read',
+        { sourceId, error: error instanceof Error ? error.message : String(error) },
+      );
+      return {};
+    }
   }
 
   /**
@@ -1948,49 +3160,92 @@ export class WorldBankApiService {
     date: string,
     read: SeriesRead,
     opts: GetDataOptions,
+    codes: readonly string[],
     ctx: Context,
+    resolvedCountries: readonly ResolvedCountryName[] = [],
+    resolvedIndicators?: ReadonlyArray<{ id: string; name: string }>,
+    resolvedSourceId?: string,
   ): Promise<DataResult> {
     const { indicatorId, frequency, page, perPage } = opts;
+    const isMulti = (resolvedIndicators?.length ?? 1) > 1;
     let { items } = read;
     let total = Number(read.paging.total ?? 0);
     // An empty series is one page, not the 0 upstream counts.
     let pages = Math.max(1, Number(read.paging.pages ?? 0));
     let periodForms = formsOf(items.map(OBSERVATION_READER.period));
+    let frequencyUnsupported = false;
 
     if (frequency) {
       let sample = items;
       if (sample.length === 0 && total > 0 && page !== 1) {
-        const first = await this.readSeriesPage(path, date, 1, perPage, ctx);
+        const first = await this.readSeriesPage(
+          path,
+          date,
+          1,
+          perPage,
+          ctx,
+          undefined,
+          resolvedSourceId,
+        );
         if (!isWbErrorEnvelope(first)) sample = first.items;
       }
-      if (sample.some((raw) => periodForm(raw.date ?? '') !== frequency)) {
+      const lacksForm = isMulti
+        ? sample.length > 0 && sample.every((raw) => periodForm(raw.date ?? '') !== frequency)
+        : sample.some((raw) => periodForm(raw.date ?? '') !== frequency);
+      if (lacksForm) {
         periodForms = formsOf(sample.map(OBSERVATION_READER.period));
         items = [];
         total = 0;
         pages = 1;
+        frequencyUnsupported = true;
       }
     }
 
+    const completeOnThisPage = page === 1 && pages <= 1 && total === items.length;
+    if (isMulti && completeOnThisPage && resolvedIndicators) {
+      items = sortObservationsByIndicators(
+        items,
+        resolvedIndicators.map((ind) => ind.id),
+      );
+    }
+
     const index = items.length > 0 ? await this.loadCountryIndex(ctx) : undefined;
-    const data = index
-      ? items.map((raw) => normalizeDataPoint(raw, index, read.paging.sourceid))
-      : [];
+    const data = index ? items.map((raw) => normalizeDataPoint(raw, index, isMulti)) : [];
     const indicatorMeta = items.length > 0 ? read.indicator : undefined;
     const lastUpdated = read.paging.lastupdated;
+    const sourceId = pagingSourceId(read.paging, resolvedSourceId);
+    const { indicator, indicators } = buildIndicatorSummary(
+      items,
+      resolvedIndicators,
+      indicatorMeta,
+      indicatorId,
+    );
+
+    let coverage: Pick<
+      DataResult,
+      'missingCountries' | 'missingLatestCodes' | 'missingByIndicator' | 'unresolvedLatestCodes'
+    > = {};
+    if (!frequencyUnsupported) {
+      coverage = completeOnThisPage
+        ? await this.checkDataCoverage(codes, items, undefined, index, sourceId, ctx, indicators)
+        : await this.missingCodesFromSource(codes, sourceId, index, ctx);
+    }
 
     return {
       data,
-      indicator: { id: indicatorMeta?.id ?? indicatorId, name: indicatorMeta?.value ?? '' },
+      indicator,
+      indicators,
       total,
       page,
       pages,
       perPage,
       nullCount: data.filter((d) => d.value === null).length,
       dateFilterDropped: false,
-      ...(typeof read.paging.sourceid === 'string' &&
-        read.paging.sourceid.trim() !== '' && { sourceId: read.paging.sourceid }),
+      ...coverage,
+      ...(sourceId !== undefined && { sourceId }),
       ...(lastUpdated && { lastUpdated }),
       periodForms,
+      ...(resolvedCountries.length > 0 && { resolvedCountries: [...resolvedCountries] }),
     };
   }
 
@@ -2006,7 +3261,9 @@ export class WorldBankApiService {
     date: string,
     read: SeriesRead,
     ctx: Context,
-    required?: ReadonlySet<string>,
+    required?: ReadonlySet<string> | ReadonlyMap<string, ReadonlySet<string>>,
+    sourceId?: string,
+    fetchOpts?: FetchOptions,
   ): Promise<SeriesRead> {
     const suspicion = suspectRead(read.items, date, required);
     if (!suspicion) return read;
@@ -2016,7 +3273,7 @@ export class WorldBankApiService {
       date,
       suspicion,
     });
-    const again = await this.readSeries(path, date, REREAD_PAGE_SIZE, ctx);
+    const again = await this.readSeries(path, date, REREAD_PAGE_SIZE, ctx, sourceId, fetchOpts);
     if (
       !isWbErrorEnvelope(again) &&
       (!suspectRead(again.items, date, required) || sameRows(read.items, again.items))
@@ -2031,94 +3288,292 @@ export class WorldBankApiService {
   }
 
   /**
+   * Read one optional recovery date within {@link OPTIONAL_RECOVERY_TIMEOUT_MS}
+   * (capped by the call deadline) and at most one retry, failing as
+   * `upstream_inconsistent` if rejected. Non-empty reads and required-period
+   * range reads pass through {@link confirmRead}; an empty singleton gate probe
+   * skips the second `per_page=19999` re-read so out-of-coverage years don't
+   * double cold-cache origin hits inside the call deadline.
+   */
+  private async readRecoveryDate(
+    path: string,
+    date: string,
+    ctx: Context,
+    required?: ReadonlySet<string> | ReadonlyMap<string, ReadonlySet<string>>,
+    sourceId?: string,
+  ): Promise<SeriesRead> {
+    const recoveryOpts: FetchOptions = { maxRetries: 1 };
+    const result = await this.withOptionalTimeout(
+      ctx,
+      OPTIONAL_RECOVERY_TIMEOUT_MS,
+      'Optional period recovery timed out.',
+      async (optCtx) => {
+        const first = await this.readSeries(
+          path,
+          date,
+          DATA_PAGE_SIZE,
+          optCtx,
+          sourceId,
+          recoveryOpts,
+        );
+        if (isWbErrorEnvelope(first)) {
+          throw serviceUnavailable(
+            `The World Bank API accepted the original date window but rejected the recovery read for date=${date}.`,
+            { reason: 'upstream_inconsistent', date },
+          );
+        }
+        if (first.items.length === 0 && !required) return first;
+        return this.confirmRead(path, date, first, optCtx, required, sourceId, recoveryOpts);
+      },
+    );
+    if (!result) throw timeout('Optional period recovery timed out.');
+    return result;
+  }
+
+  /**
    * A singleton at a form the series lacks can be honestly empty upstream even
-   * when another form overlaps it. Request two adjacent periods at the same
-   * form. Use the recovered read only if a placeable row overlaps the original
-   * window, and preserve the requested form when the response mixes forms.
+   * when another form overlaps it. Probe alternate forms with singleton dates
+   * first (unmatched singletons answer with an 85 B empty envelope while
+   * unmatched ranges dump the whole series), and only read an enclosing
+   * multi-period range (`YYYYQ1:YYYYQ4`, `YYYYM01:YYYYM12`) after a non-empty
+   * singleton confirms coverage at that form.
    */
   private async recoverSingleton(
     path: string,
     originalDate: string,
     originalWindow: MonthSpan,
     ctx: Context,
+    sourceId?: string,
   ): Promise<{ read: SeriesRead; rows: Observation[]; dateFilterDropped: boolean } | undefined> {
-    const date = widenSingletonWindow(originalDate);
-    if (!date) return;
-    const first = await this.readSeries(path, date, DATA_PAGE_SIZE, ctx);
-    if (isWbErrorEnvelope(first)) {
-      throw serviceUnavailable(
-        `The World Bank API accepted the original date window but rejected the recovery read for date=${date}.`,
-        { reason: 'upstream_inconsistent', date },
-      );
-    }
-    const read = await this.confirmRead(path, date, first, ctx);
+    const plan = singletonRecoveryPlan(originalDate);
+    if (!plan) return;
     const requestedForm = periodForm(originalDate.split(':')[0] ?? '');
-    const forms = formsOf(read.items.map(OBSERVATION_READER.period));
-    const rows = read.items.filter((raw) => {
-      const period = OBSERVATION_READER.period(raw);
-      const form = periodForm(period);
-      return (
-        form &&
-        (forms.length === 1 || form === requestedForm) &&
-        isWithinWindow(period, originalWindow)
-      );
-    });
-    if (rows.length === 0) return;
 
-    const widenedWindow = parseDateWindow(date);
-    const dateFilterDropped = widenedWindow
-      ? read.items.some((raw) => !isWithinWindow(OBSERVATION_READER.period(raw), widenedWindow))
-      : rows.length < read.items.length;
-    return { read, rows, dateFilterDropped };
-  }
+    const keepOverlapping = (items: readonly Observation[]): Observation[] => {
+      const formsByInd = new Map<string, PeriodForm[]>();
+      for (const [indKey, groupRows] of Map.groupBy(items, observationIndicatorKey)) {
+        formsByInd.set(indKey, formsOf(groupRows.map(OBSERVATION_READER.period)));
+      }
+      return items.filter((raw) => {
+        const period = OBSERVATION_READER.period(raw);
+        const form = periodForm(period);
+        const forms = formsByInd.get(observationIndicatorKey(raw)) ?? [];
+        return (
+          form !== undefined &&
+          (forms.length === 1 || form === requestedForm) &&
+          isWithinWindow(period, originalWindow)
+        );
+      });
+    };
 
-  /**
-   * Compare the caller's codes against every selected row before slicing. Most
-   * rows carry both identifiers. A page beyond the result needs the country
-   * index only when an unmatched code might be an alias of a selected row.
-   */
-  private async missingLatestCodes(
-    codes: string[],
-    rows: Observation[],
-    index: CountryIndex | undefined,
-    ctx: Context,
-  ): Promise<Pick<DataResult, 'missingLatestCodes' | 'unresolvedLatestCodes'>> {
-    if (codes.length === 1 && isAllSelector(codes[0] ?? '')) return {};
+    for (const step of plan) {
+      for (const probeDate of step.probes) {
+        const probeRead = await this.readRecoveryDate(path, probeDate, ctx, undefined, sourceId);
+        if (probeRead.items.length === 0) continue;
 
-    const selected = new Set<string>();
-    let maybeIso2 = false;
-    let maybeIso3 = false;
-    for (const row of rows) {
-      const iso3 = row.countryiso3code?.toUpperCase();
-      const code = row.country?.id?.toUpperCase();
-      if (iso3) selected.add(iso3);
-      if (code) selected.add(code);
-      maybeIso2 ||= code?.length !== 2;
-      maybeIso3 ||= !iso3 && code?.length !== 3;
-    }
-    const missing = [...new Set(codes.filter((code) => !selected.has(code.toUpperCase())))];
-    const mightBeAlias = (code: string) =>
-      (code.length === 2 && maybeIso2) || (code.length === 3 && maybeIso3);
-    if (!index && missing.some(mightBeAlias)) {
-      try {
-        index = await this.loadCountryIndex(ctx);
-      } catch (error) {
-        if (!optionalReadUnavailable(error, ctx)) throw error;
-        ctx.log.warning('Country index unavailable; omitting unresolved latest-value codes');
+        const probeForms = formsOf(probeRead.items.map(OBSERVATION_READER.period));
+        const probeRows = keepOverlapping(probeRead.items);
+        if (probeRows.length === 0) {
+          if (probeForms.length > 1 || (requestedForm && probeForms.includes(requestedForm))) {
+            return;
+          }
+          continue;
+        }
+
+        if (!step.fullRange) {
+          return {
+            read: probeRead,
+            rows: probeRows,
+            dateFilterDropped: probeRows.length < probeRead.items.length,
+          };
+        }
+
+        const rangeRead = await this.readRecoveryDate(
+          path,
+          step.fullRange,
+          ctx,
+          periodsByIndicator(probeRows),
+          sourceId,
+        );
+        const rangeRows = keepOverlapping(rangeRead.items);
+        if (rangeRows.length === 0) return;
         return {
-          missingLatestCodes: missing.filter((code) => !mightBeAlias(code)),
-          unresolvedLatestCodes: missing.filter(mightBeAlias),
+          read: rangeRead,
+          rows: rangeRows,
+          dateFilterDropped: rangeRows.length < rangeRead.items.length,
         };
       }
     }
-    const missingLatestCodes = missing.filter((code) => {
-      const entity = index?.entities.get(code.toUpperCase());
-      return (
-        !entity ||
-        (!selected.has(entity.id.toUpperCase()) && !selected.has(entity.iso2.toUpperCase()))
+    return;
+  }
+
+  /**
+   * Compare requested codes against the complete result before pagination.
+   * Matches rows by ISO3, ISO2, or alias, falling back to entity name from
+   * `/v2/country` and (when an empty-code row remains unmatched, such as
+   * source-only `TWN`/`JEY`) cached `/v2/sources/{sourceId}/country`. Under
+   * `mrnev`, `presentRows` distinguishes codes with all-null rows
+   * (`missingLatestCodes`) from codes with no rows at all (`missingCountries`).
+   * For multi-indicator calls, economies covered in at least one indicator but
+   * absent from another are disclosed per-indicator in `missingByIndicator`
+   * rather than falsely flagged as missing overall.
+   */
+  private async checkDataCoverage(
+    codes: readonly string[],
+    selectedRows: readonly Observation[],
+    presentRows: readonly Observation[] | undefined,
+    index: CountryIndex | undefined,
+    sourceId: string | undefined,
+    ctx: Context,
+    indicators?: ReadonlyArray<{ id: string; name: string }>,
+  ): Promise<
+    Pick<
+      DataResult,
+      'missingCountries' | 'missingLatestCodes' | 'missingByIndicator' | 'unresolvedLatestCodes'
+    >
+  > {
+    const isMulti = (indicators?.length ?? 1) > 1;
+    if (codes.length === 1 && isAllSelector(codes[0] ?? '')) {
+      if (isMulti && indicators && selectedRows.length > 0) {
+        const presentIndKeys = new Set(selectedRows.map(observationIndicatorKey));
+        const emptyInds = indicators
+          .filter((ind) => !presentIndKeys.has(ind.id.toLowerCase()))
+          .map((ind): MissingIndicatorCoverage => ({ indicatorId: ind.id }));
+        return emptyInds.length > 0 ? { missingByIndicator: emptyInds } : {};
+      }
+      return {};
+    }
+
+    const uniqueCodes = dedupeCodes(codes);
+    const selected = collectRowIdentities(selectedRows);
+    const present = presentRows ? collectRowIdentities(presentRows) : undefined;
+
+    const unmatched = uniqueCodes.filter((code) => !selected.codes.has(code.toUpperCase()));
+
+    const needsIndex = (code: string) =>
+      mightMatchIndex(code, selected) || (present !== undefined && mightMatchIndex(code, present));
+    if (!index && (unmatched.some(needsIndex) || (isMulti && uniqueCodes.some(needsIndex)))) {
+      try {
+        index = await this.withOptionalCoverageTimeout(ctx, (optCtx) =>
+          this.loadCountryIndex(optCtx),
+        );
+      } catch (error) {
+        if (ctx.signal.aborted) throw ctx.signal.reason ?? error;
+        if (!optionalReadUnavailable(error, ctx)) throw error;
+        ctx.log.warning('Country index unavailable; omitting unresolved coverage codes');
+      }
+      if (!index && unmatched.length > 0) {
+        const missingCountries: string[] = [];
+        const missingLatestCodes: string[] = [];
+        const unresolvedLatestCodes: string[] = [];
+        for (const code of unmatched) {
+          if (needsIndex(code)) unresolvedLatestCodes.push(code);
+          else if (present?.codes.has(code.toUpperCase())) missingLatestCodes.push(code);
+          else missingCountries.push(code);
+        }
+        return {
+          ...(missingCountries.length > 0 && { missingCountries }),
+          ...(missingLatestCodes.length > 0 && { missingLatestCodes }),
+          ...(unresolvedLatestCodes.length > 0 && { unresolvedLatestCodes }),
+        };
+      }
+    }
+
+    let stillUnmatched = unmatched.filter(
+      (code) => !matchesRowSet(code, selected, index, undefined),
+    );
+
+    let sourceNamesByCode: Map<string, string> | undefined;
+    let sourceLookupFailed = false;
+    const needsSourceNames =
+      Boolean(sourceId) &&
+      (stillUnmatched.length > 0 || isMulti) &&
+      (hasUnmatchedEmptyCodeRow(selected, uniqueCodes, index) ||
+        (present !== undefined && hasUnmatchedEmptyCodeRow(present, uniqueCodes, index)));
+    if (needsSourceNames && sourceId) {
+      try {
+        const sourceCountries = await this.fetchOptionalSourceCountries(sourceId, ctx);
+        if (sourceCountries && sourceCountries.length > 0) {
+          sourceNamesByCode = new Map();
+          for (const entry of sourceCountries) {
+            const compact = compactCountryName(entry.label);
+            if (compact) sourceNamesByCode.set(entry.id.toUpperCase(), compact);
+          }
+          stillUnmatched = stillUnmatched.filter(
+            (code) => !matchesRowSet(code, selected, index, sourceNamesByCode),
+          );
+        } else {
+          sourceLookupFailed = true;
+        }
+      } catch (error) {
+        if (ctx.signal.aborted) throw ctx.signal.reason ?? error;
+        if (!optionalReadUnavailable(error, ctx)) throw error;
+        ctx.log.warning('Source country listing unavailable; skipping empty-code name fallback', {
+          sourceId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        sourceLookupFailed = true;
+      }
+    }
+
+    const missingCountries: string[] = [];
+    const missingLatestCodes: string[] = [];
+    for (const code of stillUnmatched) {
+      // Avoid false omission when an empty-code row could belong to a source-only entity whose listing failed.
+      if (sourceLookupFailed && !index?.entities.has(code.toUpperCase())) continue;
+      if (present && matchesRowSet(code, present, index, sourceNamesByCode)) {
+        missingLatestCodes.push(code);
+      } else {
+        missingCountries.push(code);
+      }
+    }
+
+    let missingByIndicator: MissingIndicatorCoverage[] | undefined;
+    if (isMulti && indicators) {
+      const wholeMissing = new Set(
+        [...missingCountries, ...missingLatestCodes].map((c) => c.toUpperCase()),
       );
-    });
-    return missingLatestCodes.length > 0 ? { missingLatestCodes } : {};
+      const coveredCodes = uniqueCodes.filter((c) => !wholeMissing.has(c.toUpperCase()));
+      if (coveredCodes.length > 0) {
+        const selectedByInd = Map.groupBy(selectedRows, observationIndicatorKey);
+        const presentByInd = presentRows
+          ? Map.groupBy(presentRows, observationIndicatorKey)
+          : undefined;
+        const perInd: MissingIndicatorCoverage[] = [];
+        for (const ind of indicators) {
+          const indKey = ind.id.toLowerCase();
+          const indSelected = collectRowIdentities(selectedByInd.get(indKey) ?? []);
+          const indPresent = presentByInd
+            ? collectRowIdentities(presentByInd.get(indKey) ?? [])
+            : undefined;
+          const indNoRow: string[] = [];
+          const indNullOnly: string[] = [];
+          for (const code of coveredCodes) {
+            if (matchesRowSet(code, indSelected, index, sourceNamesByCode)) continue;
+            if (sourceLookupFailed && !index?.entities.has(code.toUpperCase())) continue;
+            if (indPresent && matchesRowSet(code, indPresent, index, sourceNamesByCode)) {
+              indNullOnly.push(code);
+            } else {
+              indNoRow.push(code);
+            }
+          }
+          if (indNoRow.length > 0 || indNullOnly.length > 0) {
+            perInd.push({
+              indicatorId: ind.id,
+              ...(indNoRow.length > 0 && { missingCountries: indNoRow }),
+              ...(indNullOnly.length > 0 && { missingLatestCodes: indNullOnly }),
+            });
+          }
+        }
+        if (perInd.length > 0) missingByIndicator = perInd;
+      }
+    }
+
+    return {
+      ...(missingCountries.length > 0 && { missingCountries }),
+      ...(missingLatestCodes.length > 0 && { missingLatestCodes }),
+      ...(missingByIndicator?.length && { missingByIndicator }),
+    };
   }
 
   /**
@@ -2127,36 +3582,53 @@ export class WorldBankApiService {
    * serving them, and the period forms the reads carried. The window read answers
    * nearly every call; when it falls short, one read over the {@link fullSpan} at
    * the same form follows — of the whole list for `mrv`, when every country (or
-   * the window read itself) came up short, or when a short one has no code of its
-   * own to request it by (none, or one it shares: Doing Business sends Beijing as
-   * `CHN`, which the country path reads as China alone), and otherwise of the codes
-   * of only the countries short of `count` values, whose rows then take their
-   * place in the window read's order. The widened read must hold every period the
-   * window read did.
-   *
-   * A list of short countries can name an entity the country path rejects by
-   * code — Global Economic Monitor returns legacy `YUG` under `all` — and upstream
-   * then answers the whole list with its invalid-value envelope, so the widen
-   * falls back to the list the window read was accepted for.
+   * the window read itself) came up short, when any requested indicator had no
+   * rows in the window, or when a short one has no code of its own to request it
+   * by (none, or one it shares: Doing Business sends Beijing as `CHN`, which the
+   * country path reads as China alone), and otherwise of the codes of only the
+   * countries short of `count` values, whose rows then take their place in the
+   * window read's order. The widened read must hold every period the window read
+   * did, per indicator.
    */
   private async latestRows(
     path: string,
-    indicatorId: string,
+    indicatorSegment: string,
+    indicatorIds: readonly string[],
     read: SeriesRead,
     latest: LatestSelection,
     frequency: PeriodForm | undefined,
     ctx: Context,
+    sourceId?: string,
   ): Promise<{
     rows: Observation[];
+    presentRows: Observation[];
     lastUpdated: string | undefined;
     periodForms: PeriodForm[];
     indicator?: RawDataPoint['indicator'];
   }> {
-    const form = frequency ?? selectionForm(read.items.map(OBSERVATION_READER.period));
-    const inWindow = selectLatest(read.items, latest, form, OBSERVATION_READER);
+    const isMulti = indicatorIds.length > 1;
+    const expectedIndKeys = isMulti ? indicatorIds.map((id) => id.toLowerCase()) : undefined;
+    const select = (items: readonly Observation[]) =>
+      isMulti
+        ? selectLatestByGroup(
+            items,
+            latest,
+            frequency,
+            OBSERVATION_READER,
+            observationIndicatorKey,
+            expectedIndKeys,
+          )
+        : selectLatest(
+            items,
+            latest,
+            frequency ?? selectionForm(items.map(OBSERVATION_READER.period)),
+            OBSERVATION_READER,
+          );
+    const inWindow = select(read.items);
     if (inWindow.complete) {
       return {
         rows: inWindow.rows,
+        presentRows: read.items,
         lastUpdated: read.paging.lastupdated,
         periodForms: formsOf(read.items.map(OBSERVATION_READER.period)),
       };
@@ -2164,40 +3636,62 @@ export class WorldBankApiService {
 
     const span = fullSpan(frequency ?? 'year');
     const codes = new Map(read.items.map((raw) => [observationSeries(raw), observationCode(raw)]));
-    const entitiesByCode = new Map<string, number>();
-    for (const code of codes.values())
-      entitiesByCode.set(code, (entitiesByCode.get(code) ?? 0) + 1);
+    const seriesIndKey = new Map(
+      read.items.map((raw) => [observationSeries(raw), observationIndicatorKey(raw)]),
+    );
+    // Count distinct entities per (indicator, countryCode) so distinct indicators never collide.
+    const entitiesByIndCode = new Map<string, Set<string>>();
+    const seenIndicators = new Set<string>();
+    for (const raw of read.items) {
+      const indKey = observationIndicatorKey(raw);
+      seenIndicators.add(indKey);
+      const code = observationCode(raw);
+      const bucketKey = `${indKey}|${code}`;
+      let names = entitiesByIndCode.get(bucketKey);
+      if (!names) {
+        names = new Set();
+        entitiesByIndCode.set(bucketKey, names);
+      }
+      names.add(raw.country?.value ?? '');
+    }
     const shortCodes = [...new Set(inWindow.short.map((series) => codes.get(series) ?? ''))];
+    const hasAmbiguousShortCode = inWindow.short.some((series) => {
+      const code = codes.get(series) ?? '';
+      if (!code) return true;
+      const indKey = seriesIndKey.get(series) ?? '';
+      return (entitiesByIndCode.get(`${indKey}|${code}`)?.size ?? 0) > 1;
+    });
+    const missingIndicatorInWindow = Boolean(expectedIndKeys?.some((k) => !seenIndicators.has(k)));
     let everyCountry =
       latest.mode === 'mrv' ||
+      missingIndicatorInWindow ||
       inWindow.short.length === codes.size ||
-      shortCodes.some((code) => !code || (entitiesByCode.get(code) ?? 0) > 1);
-    let widenPath = everyCountry ? path : this.dataPath(shortCodes, indicatorId);
-    let widened = await this.readSeries(widenPath, span, DATA_PAGE_SIZE, ctx);
+      hasAmbiguousShortCode;
+    let widenPath = everyCountry ? path : this.dataPath(shortCodes, indicatorSegment);
+    let widened = await this.readSeries(widenPath, span, DATA_PAGE_SIZE, ctx, sourceId);
     if (isWbErrorEnvelope(widened) && !everyCountry) {
       ctx.log.debug('Upstream rejected the short countries by code; widening the whole list', {
         path: widenPath,
       });
       everyCountry = true;
       widenPath = path;
-      widened = await this.readSeries(path, span, DATA_PAGE_SIZE, ctx);
+      widened = await this.readSeries(path, span, DATA_PAGE_SIZE, ctx, sourceId);
     }
     if (isWbErrorEnvelope(widened)) {
       throw serviceUnavailable('World Bank returned an error response for the observation series.');
     }
-    const windowPeriods = new Set(read.items.map(OBSERVATION_READER.period));
-    const whole = await this.confirmRead(widenPath, span, widened, ctx, windowPeriods);
-    const selected = selectLatest(
-      whole.items,
-      latest,
-      form ?? selectionForm(whole.items.map(OBSERVATION_READER.period)),
-      OBSERVATION_READER,
-    ).rows;
+    const windowPeriods = isMulti
+      ? periodsByIndicator(read.items)
+      : new Set(read.items.map(OBSERVATION_READER.period));
+    const whole = await this.confirmRead(widenPath, span, widened, ctx, windowPeriods, sourceId);
+    const selected = select(whole.items).rows;
     const lastUpdated = read.paging.lastupdated || whole.paging.lastupdated;
-    const periodForms = formsOf([...read.items, ...whole.items].map(OBSERVATION_READER.period));
+    const presentRows = [...read.items, ...whole.items];
+    const periodForms = formsOf(presentRows.map(OBSERVATION_READER.period));
     if (everyCountry)
       return {
         rows: selected,
+        presentRows,
         lastUpdated,
         periodForms,
         indicator: selected.length > 0 ? whole.indicator : undefined,
@@ -2206,93 +3700,127 @@ export class WorldBankApiService {
     const short = new Set(inWindow.short);
     const order = new Map([...codes.keys()].map((s, i) => [s, i]));
     const position = (raw: Observation) => order.get(observationSeries(raw)) ?? order.size;
+    const widenedForShort = selected.filter((raw) => short.has(observationSeries(raw)));
     const rows = [
       ...inWindow.rows.filter((raw) => !short.has(observationSeries(raw))),
-      ...selected,
+      ...widenedForShort,
     ].sort((a, b) => position(a) - position(b));
-    return { rows, lastUpdated, periodForms };
+    return { rows, presentRows, lastUpdated, periodForms };
   }
 
-  /**
-   * One page of observations. The page size is reduced to
-   * {@link MAX_OBSERVATIONS_PER_PAGE} once, here, so every path below serves and
-   * counts pages at that size.
-   *
-   * Every standard-endpoint read carries `date` and never `mrv`, `mrnev`, or
-   * `frequency`, which the API's response cache does not key on: `date_range` as
-   * given, the {@link latestWindow} at the `frequency` form for `mrv` and
-   * `mrnev`, and otherwise the {@link fullSpan} at that form. A call with neither
-   * `date_range` nor `mrv`/`mrnev` reads just the page asked for
-   * ({@link servePage}). Every other read takes every upstream page and passes
-   * {@link confirmRead} before anything is served, and pages are sliced locally
-   * out of the rows served — those inside `date_range`, or those `mrv`/`mrnev`
-   * select — so `total` and `pages` are the same on every page.
-   *
-   * A window's period form selects which periods a series publishing several
-   * returns (Global Economic Monitor: a year window its annual rows, a quarter or
-   * month window rows at that form, null-filled where it has none). A window the
-   * API can't apply — one overlapping no part of the series, or at a form a
-   * single-form series lacks — makes upstream discard the filter and return the
-   * whole series, which is indistinguishable from a hit until the returned
-   * periods are checked against the ones asked for, so rows are kept by their
-   * overlap with the window: `2019:2021` keeps a quarterly series' twelve quarters.
-   */
   async getData(requested: GetDataOptions, ctx: Context): Promise<DataResult> {
     ctx = withCallDeadline(ctx);
     const opts = { ...requested, perPage: Math.min(requested.perPage, MAX_OBSERVATIONS_PER_PAGE) };
-    const { indicatorId, countries, dateRange, dimensionValue, frequency, page, perPage } = opts;
+    const { countries, dateRange, dimensionValue, frequency, page, perPage } = opts;
+    const parsedIds = dedupeIndicatorIds(splitIndicatorIds(opts.indicatorIds ?? opts.indicatorId));
+    const indicatorIds = parsedIds.length > 0 ? parsedIds : [opts.indicatorId];
+    const isMulti = indicatorIds.length > 1;
+    const indicatorId = indicatorIds.join(';');
     const latest = latestSelection(opts);
     if (opts.sourceId !== undefined)
-      return this.serveFromSource(opts, 'Explicitly selected source', ctx);
+      return this.serveFromSource(
+        { ...opts, indicatorId, indicatorIds },
+        'Explicitly selected source',
+        ctx,
+      );
 
-    const codes = Array.isArray(countries) ? countries : countries.split(';');
-    const path = this.dataPath(codes, indicatorId);
+    let resolvedSourceId: string | undefined;
+    let resolvedSourceName: string | undefined;
+    let resolvedIndicators: Array<{ id: string; name: string }> | undefined;
+    let requestIndicatorSegment = indicatorId;
+    if (isMulti) {
+      const resolved = await this.resolveMultiIndicatorSource(indicatorIds, ctx);
+      resolvedSourceId = resolved.sourceId;
+      resolvedSourceName = resolved.sourceName;
+      resolvedIndicators = resolved.indicators;
+      requestIndicatorSegment = resolved.indicators.map((ind) => ind.id).join(';');
+    }
+
+    const rawCodes = Array.isArray(countries) ? countries : splitCountryCodes(countries);
+    const { effectiveCodes: codes, resolvedCountries } = await this.resolveStandardCountryTokens(
+      rawCodes,
+      indicatorId,
+      ctx,
+    );
+    const resolvedDate =
+      dateRange && frequency ? resolveDateRangeFrequency(dateRange, frequency) : undefined;
+    const effectiveDateRange = resolvedDate?.kind === 'finer' ? resolvedDate.dateRange : dateRange;
+    const strictFrequency = Boolean(opts.strictFrequency) || resolvedDate?.kind === 'finer';
+    const path = this.dataPath(codes, requestIndicatorSegment);
     const date =
-      dateRange ??
+      effectiveDateRange ??
       (latest
         ? latestWindow(latest.count, new Date().getUTCFullYear(), frequency)
         : fullSpan(frequency ?? 'year'));
-    ctx.log.debug('Fetching data', { indicatorId, countries: codes, date });
+    ctx.log.debug('Fetching data', {
+      indicatorId: requestIndicatorSegment,
+      sourceId: resolvedSourceId,
+      countries: codes,
+      date,
+    });
 
-    const paged = dateRange === undefined && !latest;
+    const paged = effectiveDateRange === undefined && !latest;
     const first = paged
-      ? await this.readSeriesPage(path, date, page, perPage, ctx)
-      : await this.readSeries(path, date, DATA_PAGE_SIZE, ctx);
+      ? await this.readSeriesPage(path, date, page, perPage, ctx, undefined, resolvedSourceId)
+      : await this.readSeries(path, date, DATA_PAGE_SIZE, ctx, resolvedSourceId);
 
     if (isWbErrorEnvelope(first)) {
-      // The /country/{codes}/indicator/{id} endpoint wraps errors in an array:
-      // [{ message: [...] }], so the envelope itself is an array and .message
-      // would be undefined. Unwrap before accessing.
       const envelope = (Array.isArray(first) ? first[0] : first) as WbErrorEnvelope;
       const detail = envelope.message[0]?.value ?? 'Invalid value';
 
-      // Upstream emits one message per rejected path segment and never names
-      // which, so two entries prove both segments are bad; one entry needs a
-      // second lookup to place. The id-120 envelope text is identical in every
-      // case. Id 175 is the exception: upstream reaches it only once the country
-      // codes have passed, and it means this endpoint does not serve the
-      // indicator — its catalog source's source-scoped API is tried instead.
       if (envelope.message.length > 1) {
-        const countryCodes = await this.blamedCountryCodes(codes, ctx);
+        const { countryCodes, candidates } = await this.blamedCountryCodes(codes, ctx);
         throw notFound(
           `Neither indicator "${indicatorId}" nor country code(s) "${countryCodes}" are valid. Detail: ${detail}. Use worldbank_search_indicators and worldbank_list_countries.`,
-          { reason: 'indicator_and_country_not_found', indicatorId, countryCodes, detail },
+          {
+            reason: 'indicator_and_country_not_found',
+            indicatorId,
+            countryCodes,
+            detail,
+            ...(candidates.length > 0 && { candidates }),
+          },
         );
       }
       if (envelope.message[0]?.id === NOT_SERVED_MESSAGE_ID) {
-        return this.serveFromSource(opts, detail, ctx);
+        if (isMulti && resolvedIndicators && resolvedSourceId) {
+          const canonicalIds = resolvedIndicators.map((ind) => ind.id);
+          const formattedIds = canonicalIds.map((id) => `"${id}"`).join(', ');
+          const sourceLabel = resolvedSourceName
+            ? `${resolvedSourceName} (source ${resolvedSourceId})`
+            : `source ${resolvedSourceId}`;
+          throw notFound(
+            `The standard World Bank data endpoint does not serve ${formattedIds} from ${sourceLabel} (no automatic source-scoped fallback for multi-indicator calls). Pass source_id="${resolvedSourceId}" (with dimension_value if the source has a Version dimension) or query one indicator at a time. Detail: ${detail.replace(/\.$/, '')}.`,
+            {
+              reason: 'indicator_not_queryable',
+              indicatorId: requestIndicatorSegment,
+              indicatorIds: canonicalIds,
+              sourceId: resolvedSourceId,
+              ...(resolvedSourceName && { sourceName: resolvedSourceName }),
+              detail,
+            },
+          );
+        }
+        return this.serveFromSource(
+          { ...opts, indicatorId, indicatorIds, countries: codes },
+          detail,
+          ctx,
+          resolvedCountries,
+        );
       }
-      if ((await this.lookupCatalogRows(indicatorId, ctx)).length === 0) {
+      if (!isMulti && (await this.lookupCatalogRows(indicatorId, ctx)).length === 0) {
         throw notFound(
           `Indicator "${indicatorId}" not found. Use worldbank_search_indicators to find valid IDs.`,
           { reason: 'indicator_not_found', indicatorId, detail },
         );
       }
-      const countryCodes = await this.blamedCountryCodes(codes, ctx);
-      throw notFound(
-        `Country code(s) "${countryCodes}" not valid. Detail: ${detail}. Use worldbank_list_countries to browse valid codes.`,
-        { reason: 'country_not_found', countryCodes, indicatorId, detail },
-      );
+      const { countryCodes, candidates } = await this.blamedCountryCodes(codes, ctx);
+      throw notFound(formatCountryNotFoundMessage(countryCodes, candidates, detail), {
+        reason: 'country_not_found',
+        countryCodes,
+        indicatorId,
+        detail,
+        ...(candidates.length > 0 && { candidates }),
+      });
     }
 
     // The standard endpoint has no dimension beyond country, indicator, and date,
@@ -2304,15 +3832,32 @@ export class WorldBankApiService {
       );
     }
 
-    if (paged) return this.servePage(path, date, first, opts, ctx);
+    if (paged)
+      return this.servePage(
+        path,
+        date,
+        first,
+        { ...opts, indicatorId, indicatorIds },
+        codes,
+        ctx,
+        resolvedCountries,
+        resolvedIndicators,
+        resolvedSourceId,
+      );
 
-    const confirmed = await this.confirmRead(path, date, first, ctx);
-    const dateWindow = parseDateWindow(dateRange);
+    const confirmed = await this.confirmRead(path, date, first, ctx, undefined, resolvedSourceId);
+    const dateWindow = parseDateWindow(effectiveDateRange);
     let recovery: Awaited<ReturnType<typeof this.recoverSingleton>>;
     let overlapCheckUnavailable = false;
-    if (dateRange && dateWindow && confirmed.items.length === 0) {
+    if (effectiveDateRange && dateWindow && confirmed.items.length === 0 && !strictFrequency) {
       try {
-        recovery = await this.recoverSingleton(path, dateRange, dateWindow, ctx);
+        recovery = await this.recoverSingleton(
+          path,
+          effectiveDateRange,
+          dateWindow,
+          ctx,
+          resolvedSourceId,
+        );
       } catch (error) {
         if (!optionalReadUnavailable(error, ctx)) throw error;
         overlapCheckUnavailable = true;
@@ -2321,35 +3866,78 @@ export class WorldBankApiService {
     const read = recovery?.read ?? confirmed;
 
     let rows = recovery?.rows ?? read.items;
+    let presentRows: Observation[] | undefined;
     let selectedIndicator: RawDataPoint['indicator'];
     let lastUpdated = read.paging.lastupdated;
     let periodForms = formsOf(read.items.map(OBSERVATION_READER.period));
     let dateFilterDropped = recovery?.dateFilterDropped ?? false;
+    const canonicalIds = resolvedIndicators
+      ? resolvedIndicators.map((ind) => ind.id)
+      : indicatorIds;
     if (latest) {
       ({
         rows,
+        presentRows,
         lastUpdated,
         periodForms,
         indicator: selectedIndicator,
-      } = await this.latestRows(path, indicatorId, read, latest, frequency, ctx));
+      } = await this.latestRows(
+        path,
+        requestIndicatorSegment,
+        canonicalIds,
+        read,
+        latest,
+        frequency,
+        ctx,
+        resolvedSourceId,
+      ));
     } else if (dateWindow && !recovery) {
-      rows = read.items.filter((raw) => isWithinWindow(OBSERVATION_READER.period(raw), dateWindow));
+      const formsByInd = isMulti
+        ? new Map(
+            [...Map.groupBy(read.items, observationIndicatorKey).entries()].map(
+              ([indKey, groupRows]) => [indKey, formsOf(groupRows.map(OBSERVATION_READER.period))],
+            ),
+          )
+        : undefined;
+      rows = read.items.filter((raw) => {
+        const period = OBSERVATION_READER.period(raw);
+        const indForms = formsByInd?.get(observationIndicatorKey(raw)) ?? periodForms;
+        const enforceForm = frequency !== undefined && (strictFrequency || indForms.length > 1);
+        if (enforceForm && periodForm(period) !== frequency) return false;
+        return isWithinWindow(period, dateWindow);
+      });
       dateFilterDropped = rows.length < read.items.length;
     }
 
+    if (isMulti) rows = sortObservationsByIndicators(rows, canonicalIds);
+
     const indicatorMeta = read.items.length > 0 ? read.indicator : selectedIndicator;
+    const { indicator, indicators } = buildIndicatorSummary(
+      rows,
+      resolvedIndicators,
+      indicatorMeta,
+      indicatorId,
+    );
+
     const start = (page - 1) * perPage;
     const pageRows = rows.slice(start, start + perPage);
     const index = pageRows.length > 0 ? await this.loadCountryIndex(ctx) : undefined;
-    const coverage =
-      latest?.mode === 'mrnev' ? await this.missingLatestCodes(codes, rows, index, ctx) : {};
-    const data = index
-      ? pageRows.map((raw) => normalizeDataPoint(raw, index, read.paging.sourceid))
-      : [];
+    const sourceId = pagingSourceId(read.paging, resolvedSourceId);
+    const coverage = await this.checkDataCoverage(
+      codes,
+      rows,
+      latest?.mode === 'mrnev' ? presentRows : undefined,
+      index,
+      sourceId,
+      ctx,
+      indicators,
+    );
+    const data = index ? pageRows.map((raw) => normalizeDataPoint(raw, index, isMulti)) : [];
 
     return {
       data,
-      indicator: { id: indicatorMeta?.id ?? indicatorId, name: indicatorMeta?.value ?? '' },
+      indicator,
+      indicators,
       total: rows.length,
       page,
       pages: Math.max(1, Math.ceil(rows.length / perPage)),
@@ -2358,11 +3946,11 @@ export class WorldBankApiService {
       dateFilterDropped,
       ...(overlapCheckUnavailable && { overlapCheckUnavailable }),
       ...coverage,
-      ...(typeof read.paging.sourceid === 'string' &&
-        read.paging.sourceid.trim() !== '' && { sourceId: read.paging.sourceid }),
+      ...(sourceId !== undefined && { sourceId }),
       ...(lastUpdated && { lastUpdated }),
       periodForms,
       allNull: rows.length > 0 && rows.every((raw) => !OBSERVATION_READER.hasValue(raw)),
+      ...(resolvedCountries.length > 0 && { resolvedCountries }),
     };
   }
 }

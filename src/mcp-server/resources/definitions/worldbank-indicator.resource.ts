@@ -17,7 +17,7 @@ export const worldbankIndicatorResource = resource('worldbank://indicator/{indic
   name: 'worldbank-indicator',
   title: 'World Bank Indicator',
   description:
-    'Read metadata for one World Bank indicator by ID: name, description, unit, source, and thematic topics. A stable reference URI; use worldbank_search_indicators to discover indicator IDs.',
+    'Read metadata for one World Bank indicator by ID: name, description, unit, aggregation method, periodicity, reference period, license, source, and topics. A stable reference URI; use worldbank_search_indicators to discover indicator IDs.',
   mimeType: 'application/json',
   params: z.object({
     indicatorId: z
@@ -28,7 +28,11 @@ export const worldbankIndicatorResource = resource('worldbank://indicator/{indic
   output: z.object({
     id: z.string().describe('Indicator ID.'),
     name: z.string().describe('Indicator name.'),
-    unit: z.string().describe('Unit of measurement.'),
+    unit: z.string().describe('Unit of measurement; empty when unspecified.'),
+    aggregationMethod: z.string().nullable().describe('Aggregation method; null when unpublished.'),
+    periodicity: z.string().nullable().describe('Data periodicity; null when unpublished.'),
+    referencePeriod: z.string().nullable().describe('Reference period; null when unpublished.'),
+    license: z.string().nullable().describe('Data license; null when unpublished.'),
     sourceId: z.string().describe('Source dataset ID.'),
     sourceName: z.string().describe('Source dataset name.'),
     sourceNote: z.string().describe('Detailed indicator description.'),
@@ -43,6 +47,12 @@ export const worldbankIndicatorResource = resource('worldbank://indicator/{indic
           .describe('A thematic topic entry.'),
       )
       .describe('Thematic topics.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when series metadata could not be read and catalog defaults were returned.',
+      ),
   }),
 
   errors: [
@@ -80,7 +90,17 @@ export const worldbankIndicatorResource = resource('worldbank://indicator/{indic
       );
     }
     try {
-      return await getWorldBankApiService().getIndicator(params.indicatorId, ctx);
+      const {
+        methodology: _methodology,
+        limitations: _limitations,
+        otherNotes: _otherNotes,
+        metadataNotice,
+        ...short
+      } = await getWorldBankApiService().getIndicator(params.indicatorId, ctx);
+      return {
+        ...short,
+        ...(metadataNotice !== undefined && { notice: metadataNotice }),
+      };
     } catch (err) {
       // Only an upstream miss is a not-found. Network failures, timeouts, and
       // 5xx keep their own classification so the caller retries instead of

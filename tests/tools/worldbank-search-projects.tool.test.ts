@@ -38,6 +38,7 @@ const project = {
   borrower: null,
   implementingAgency: null,
   boardApprovalDate: '2026-03-30',
+  effectiveDate: null as string | null,
   closingDate: '2031-12-19',
   projectCost: null,
   totalCommitment: 41_800_000,
@@ -47,6 +48,12 @@ const project = {
   financialTypes: ['IBRD', 'Other'],
   esRiskRating: null,
   parentProjectId: null,
+  ratings: null as {
+    implementationProgress: string[];
+    developmentObjective: string[];
+    ratedOn: string | null;
+  } | null,
+  evaluation: null as { outcome: string | null; evaluatedOn: string | null } | null,
   majorSectors: ['Public Administration', 'Education'],
   sectors: [
     {
@@ -1452,5 +1459,321 @@ describe('worldbankSearchProjects', () => {
     const tool = await loadTool();
     const [block] = tool.format?.({ projects: [] }) ?? [];
     expect((block as { text: string }).text).toContain('No projects returned.');
+  });
+
+  // ─── Query punctuation normalization & exclusion-only notices (#113) ──────
+
+  it.each([
+    ['solar?', 'solar'],
+    ['solar projects in Nigeria?', 'solar projects in Nigeria'],
+    ['solar ?', 'solar'],
+    ['solar~', 'solar'],
+    ['solar~2', 'solar 2'],
+    ['~solar', 'solar'],
+    ['solar ~ wind', 'solar wind'],
+    ['solar:wind', 'solar wind'],
+    ['project_name:solar', 'project_name solar'],
+    ['solar^2', 'solar 2'],
+    ['solar^', 'solar'],
+    ['women’s', "women's"],
+    ['‘solar’', "'solar'"],
+    ['“clean cooking”', '"clean cooking"'],
+    ['“solar wind”~5', '"solar wind"~5'],
+    ['“a” and “b”', '"a" and "b"'],
+    ['"27” solar"', '"27” solar"'],
+    ['27” monitor', '27” monitor'],
+    ['“a "b" c”', '“a "b" c”'],
+    ['"a “b” c"', '"a “b” c"'],
+    ['"a \\"b” c"', '"a \\"b” c"'],
+    ['“unmatched', '“unmatched'],
+    ['”reversed“', '”reversed“'],
+    ['“solar” 27”', '"solar" 27”'],
+    ['"solar wind"~5', '"solar wind"~5'],
+    ['"water supply"', '"water supply"'],
+    ['water AND sanitation', 'water AND sanitation'],
+    ['water -sanitation', 'water -sanitation'],
+    ['mini-grid', 'mini-grid'],
+    ['+solar', '+solar'],
+    ['solar*', 'solar*'],
+    ['São Paulo', 'São Paulo'],
+  ])(
+    'normalizes query %j to %j before sending and echoes it on both surfaces',
+    async (raw, expected) => {
+      const search = await stubService({ projects: [project], total: 1 });
+      const tool = await loadTool();
+      const result = await runToolContract(tool, { query: raw });
+
+      expect(result.isError).toBeFalsy();
+      expect(search.mock.calls[0]?.[0]).toMatchObject({ query: expected });
+      expect(result.structuredContent).toMatchObject({ appliedFilters: { query: expected } });
+      expect(textOf(result)).toContain('query=');
+    },
+  );
+
+  it.each(['?', '???', ':::', '^^^', '~~~', '? : ^ ~'])(
+    'rejects punctuation-only query %j as invalid_query before any request',
+    async (query) => {
+      const search = await stubService({ projects: [project], total: 1 });
+      const tool = await loadTool();
+      const result = await runToolContract(tool, { query });
+
+      const expectedHint =
+        'Include at least one searchable word in query, or omit query to browse by other filters.';
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_query',
+            retryable: false,
+            recovery: { hint: expectedHint },
+          },
+        },
+      });
+      const text = textOf(result);
+      expect(text).toContain('reason invalid_query');
+      expect(text).toContain(`Recovery: ${expectedHint}`);
+      expect(text).not.toContain('brackets');
+      expect(search).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'NOT solar',
+    '-solar',
+    '-solar -wind',
+    'NOT "solar power"',
+    '-"solar power"',
+    'NOT (solar)',
+    '-(solar)',
+    '(-solar)',
+    'NOT solar AND NOT wind',
+  ])('explains exclusion-only zero-hit query %j in the empty-result notice', async (query) => {
+    await stubService({ projects: [], total: 0 });
+    const tool = await loadTool();
+    const result = await runToolContract(tool, { query });
+
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toMatch(/only excludes terms/i);
+    expect(textOf(result)).toMatch(/only excludes terms/i);
+  });
+
+  it('adds exclusion-only advice alongside country probe diagnostics when a country search is zero', async () => {
+    await stubService({ projects: [], total: 0, countryOnlyTotal: 412 });
+    const tool = await loadTool();
+    const result = await runToolContract(tool, { countries: 'BR', query: 'NOT solar' });
+
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).toMatch(/BR match 412 projects/);
+    expect(notice).toMatch(/only excludes terms/i);
+  });
+
+  it.each([
+    'solar -wind',
+    'solar NOT wind',
+    '"solar" -"wind"',
+    'mini-grid',
+    '-solar wind',
+    'NOT solar wind',
+    '"NOT solar"',
+    'not solar',
+  ])('does not misfire exclusion-only notice on positive zero-hit query %j', async (query) => {
+    await stubService({ projects: [], total: 0 });
+    const tool = await loadTool();
+    const result = await runToolContract(tool, { query });
+
+    const notice = (result.structuredContent as { notice: string }).notice;
+    expect(notice).not.toMatch(/only excludes terms/i);
+  });
+
+  it('notes diacritic sensitivity in the query input description', async () => {
+    const tool = await loadTool();
+    const queryDesc = (tool.input.shape.query as unknown as { description: string }).description;
+    expect(queryDesc).toMatch(/diacritic/i);
+  });
+
+  // ─── Blank parent_project_id & empty es_risk_rating (#114) ────────────────
+
+  it('treats empty es_risk_rating and blank parent_project_id as unset on all surfaces', async () => {
+    const search = await stubService({ projects: [], total: 0, countryOnlyTotal: 50 });
+    const tool = await loadTool();
+    for (const parent_project_id of ['', '   ']) {
+      const result = await runToolContract(tool, {
+        countries: 'BR',
+        status: ['Pipeline'],
+        es_risk_rating: [],
+        parent_project_id,
+      });
+      expect(result.isError).toBeFalsy();
+      const sent = search.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+      expect(sent).not.toHaveProperty('esRiskRatings');
+      expect(sent).not.toHaveProperty('parentProjectId');
+      const applied = (result.structuredContent as { appliedFilters: Record<string, unknown> })
+        .appliedFilters;
+      expect(applied).not.toHaveProperty('esRiskRating');
+      expect(applied).not.toHaveProperty('parentProjectId');
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(notice).not.toContain('es_risk_rating');
+      expect(notice).not.toContain('parent_project_id');
+      expect(textOf(result)).not.toContain('es_risk_rating=');
+      expect(textOf(result)).not.toContain('parent_project_id=');
+    }
+  });
+
+  it.each(['p176758', ' p176758 ', '  P176758\t'])(
+    'trims and uppercases parent_project_id %j before sending and echoing',
+    async (parent_project_id) => {
+      const search = await stubService({ projects: [project], total: 1 });
+      const tool = await loadTool();
+      const result = await runToolContract(tool, { parent_project_id });
+
+      expect(result.isError).toBeFalsy();
+      expect(search.mock.calls[0]?.[0]).toMatchObject({ parentProjectId: 'P176758' });
+      expect(result.structuredContent).toMatchObject({
+        appliedFilters: { parentProjectId: 'P176758' },
+      });
+      expect(textOf(result)).toContain('parent_project_id=P176758');
+    },
+  );
+
+  it.each(['bad', 'P176758^P180547', 'P12345', 'P1234567'])(
+    'rejects invalid parent_project_id %j with the expected message',
+    async (parent_project_id) => {
+      const tool = await loadTool();
+      const parsed = tool.input.safeParse({ parent_project_id });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success) {
+        expect(parsed.error.issues[0]?.message).toBe(
+          'Use a project ID of P followed by 6 digits, such as P176758.',
+        );
+      }
+    },
+  );
+
+  // ─── Worst-case linear timing for query & parent_project_id (#113, #114) ──
+
+  it('keeps query normalization, exclusion scanning, and parent_project_id validation linear on worst-case inputs', async () => {
+    await stubService({ projects: [], total: 0 });
+    const tool = await loadTool();
+    const n = 20_000;
+    const worstQueries = [
+      '§1 x'.repeat(n) + '\ny',
+      '  \r\n'.repeat(n) + 'solar',
+      'NOT '.repeat(n),
+      '"' + '~'.repeat(n),
+      '('.repeat(2_000) + '-a' + ')'.repeat(2_000),
+      '\u201c'.repeat(n),
+      '\u201d'.repeat(n),
+      '"' + '\u201c'.repeat(n) + '"',
+    ];
+    const worstParentIds = [' '.repeat(n) + '!', '  \r\n'.repeat(n) + '!'];
+
+    const before = process.cpuUsage();
+    for (const q of worstQueries) {
+      await tool.handler(
+        tool.input.parse({ query: q }),
+        createMockContext({ errors: tool.errors }),
+      );
+    }
+    for (const id of worstParentIds) {
+      expect(tool.input.safeParse({ parent_project_id: id }).success).toBe(false);
+    }
+    const elapsedMs = (process.cpuUsage(before).user + process.cpuUsage(before).system) / 1000;
+    // Quadratic backtracking on 20k chars blows past seconds; linear finishes in tens of ms.
+    expect(elapsedMs).toBeLessThan(500);
+  });
+
+  // ─── Status, boardApprovalDate, projectCost, and ratings descriptions (#115, #116, #118) ──
+
+  it('describes Pipeline, Dropped, boardApprovalDate, projectCost, ratings, and evaluation accurately', async () => {
+    const tool = await loadTool();
+    const statusDesc = (tool.input.shape.status as unknown as { description: string }).description;
+    const item = (
+      tool.output.shape.projects as unknown as {
+        element: { shape: Record<string, { description?: string }> };
+      }
+    ).element.shape;
+
+    expect(statusDesc).toMatch(/Pipeline \(in preparation, not yet approved by the Board\)/);
+    expect(statusDesc).toMatch(/Dropped \(cancelled or abandoned, usually before approval\)/);
+    expect(statusDesc).toMatch(/Active \(under implementation\)/);
+    expect(statusDesc).toMatch(/Closed \(finished disbursing\)/);
+    expect(item.boardApprovalDate?.description).toMatch(
+      /Pipeline project.*scheduled.*past or future/i,
+    );
+
+    expect(item.projectCost?.description).toMatch(/null where no cost is published/i);
+    expect(item.projectCost?.description).not.toMatch(/including Bank and non-Bank funding/i);
+
+    expect(item.ratings?.description).toMatch(/Bank supervision/i);
+    expect(item.evaluation?.description).toMatch(/Independent Evaluation Group \(IEG\)/);
+    expect(item.effectiveDate?.description).toMatch(/YYYY-MM-DD/);
+  });
+
+  // ─── Ratings, evaluation, and effectiveDate rendering (#118) ──────────────
+
+  it('renders ratings, evaluation, and effectiveDate on both surfaces, including partial and null cases', async () => {
+    const rated = {
+      ...project,
+      id: 'P180231',
+      effectiveDate: '2023-02-20',
+      ratings: {
+        implementationProgress: ['Moderately Satisfactory', 'Satisfactory'],
+        developmentObjective: ['Satisfactory'],
+        ratedOn: '2025-06-30',
+      },
+      evaluation: { outcome: 'Satisfactory', evaluatedOn: '2026-09-08' },
+    };
+    const partial = {
+      ...project,
+      id: 'P117081',
+      effectiveDate: '2011-10-21',
+      ratings: {
+        implementationProgress: ['Satisfactory'],
+        developmentObjective: [] as string[],
+        ratedOn: '2015-10-06',
+      },
+      evaluation: { outcome: 'Moderately Satisfactory', evaluatedOn: '2017-03-02' },
+    };
+    const hostile = {
+      ...project,
+      id: 'P999999',
+      effectiveDate: '2020-01-01',
+      ratings: {
+        implementationProgress: ['Sat *a* [b]'],
+        developmentObjective: ['PDO | `c`'],
+        ratedOn: '2024-01-01',
+      },
+      evaluation: { outcome: 'Out *x*', evaluatedOn: '2025-01-01' },
+    };
+    await stubService({ projects: [rated, partial, sparseProject, hostile], total: 4 });
+    const tool = await loadTool();
+    const result = await runToolContract(tool, {});
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      projects: [
+        { effectiveDate: '2023-02-20', ratings: rated.ratings, evaluation: rated.evaluation },
+        { effectiveDate: '2011-10-21', ratings: partial.ratings, evaluation: partial.evaluation },
+        { effectiveDate: null, ratings: null, evaluation: null },
+        { ratings: hostile.ratings, evaluation: hostile.evaluation },
+      ],
+    });
+    const text = textOf(result);
+    expect(text).toContain('**effectiveDate:** 2023-02-20');
+    expect(text).toContain(
+      '- **ratings:** implementationProgress Moderately Satisfactory, Satisfactory · developmentObjective Satisfactory · ratedOn 2025-06-30',
+    );
+    expect(text).toContain('- **evaluation:** outcome Satisfactory · evaluatedOn 2026-09-08');
+    expect(text).toContain(
+      '- **ratings:** implementationProgress Satisfactory · developmentObjective none · ratedOn 2015-10-06',
+    );
+    expect(text).toContain('**effectiveDate:** null');
+    expect(text).toContain('- **ratings:** null');
+    expect(text).toContain('- **evaluation:** null');
+    expect(text).toContain(
+      '- **ratings:** implementationProgress Sat \\*a\\* \\[b\\] · developmentObjective PDO \\| \\`c\\` · ratedOn 2024-01-01',
+    );
+    expect(text).toContain('- **evaluation:** outcome Out \\*x\\* · evaluatedOn 2025-01-01');
   });
 });

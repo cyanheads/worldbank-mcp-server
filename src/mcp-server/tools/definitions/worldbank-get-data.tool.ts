@@ -14,13 +14,24 @@ import { MAX_OBSERVATIONS_PER_PAGE } from '@/services/response-budget.js';
 import {
   CATALOG_FILTER_ID,
   COUNTRY_LIST_CONTENT,
-  INDICATOR_ID,
-  INDICATOR_ID_MESSAGE,
+  dedupeIndicatorIds,
+  hasValidIndicatorIds,
+  INDICATOR_ARRAY_ITEM_CHARS,
+  INDICATOR_LIST_CHARS,
+  INDICATOR_LIST_MESSAGE,
   isAllSelector,
+  MAX_INDICATORS_PER_QUERY,
   SOURCE_ID_MESSAGE,
   splitCountryCodes,
+  splitIndicatorIds,
 } from '@/services/worldbank/identifiers.js';
-import { type PeriodForm, parseDateWindow, periodForm } from '@/services/worldbank/periods.js';
+import {
+  formatSpanAtForm,
+  type PeriodForm,
+  parseDateWindow,
+  periodForm,
+  resolveDateRangeFrequency,
+} from '@/services/worldbank/periods.js';
 import type { SourceScopedDisclosure } from '@/services/worldbank/types.js';
 import { type DataResult, getWorldBankApiService } from '@/services/worldbank/worldbank-service.js';
 
@@ -46,18 +57,11 @@ function allNullWindowNotice(dateRange: string): string | undefined {
   const form = periodForm(dateRange.split(':')[0] ?? '');
   const span = parseDateWindow(dateRange);
   if (!span || (form !== 'quarter' && form !== 'month')) return;
-  const year = (month: number) => Math.floor(month / 12);
-  const spell = (first: string, last: string) => `"${first === last ? first : `${first}:${last}`}"`;
-  const at = {
-    year: (m: number) => String(year(m)),
-    quarter: (m: number) => `${year(m)}Q${Math.floor((m % 12) / 3) + 1}`,
-    month: (m: number) => `${year(m)}M${String((m % 12) + 1).padStart(2, '0')}`,
-  };
   const other = form === 'quarter' ? 'month' : 'quarter';
   return (
     `Every observation in date_range "${dateRange}" is null: this series may not publish ${FORM_FREQUENCY[form]} values. ` +
-    `Ask for the same span by ${other} (${spell(at[other](span.start), at[other](span.end))}) ` +
-    `or by year (${spell(at.year(span.start), at.year(span.end))}), or use frequency with mrv or mrnev for the latest values at each form.`
+    `Ask for the same span by ${other} ("${formatSpanAtForm(span, other)}") ` +
+    `or by year ("${formatSpanAtForm(span, 'year')}"), or pair frequency with date_range, mrv, or mrnev.`
   );
 }
 
@@ -99,7 +103,7 @@ const EMPTY_COUNTRIES_MESSAGE = 'Provide at least one country code, or "all" for
 
 export const worldbankGetData = tool('worldbank_get_data', {
   title: 'Get World Bank Indicator Data',
-  description: `Query one World Bank indicator's values for countries across periods — the primary data tool; find indicator_id with worldbank_search_indicators. Set at most one of date_range, mrv, or mrnev, and frequency only without date_range. For "all" countries, page at up to ${MAX_OBSERVATIONS_PER_PAGE} per page. Indicators the standard data endpoint does not serve — WDI Database Archives, PEFA, ICP, GDLD, International Debt Statistics: DSSI, Food Prices for Nutrition — are answered from their own dataset; the response then carries sourceScoped, naming the dataset and the dimension value applied, since those values can be archived or superseded figures.`,
+  description: `Query 1–60 World Bank indicators from one source for countries across periods; find indicator_id with worldbank_search_indicators. Set at most one of date_range, mrv, or mrnev; frequency pairs with a matching or coarser date_range. Page "all" countries at up to ${MAX_OBSERVATIONS_PER_PAGE} per page. Single-ID unserved series (WDI Archives, PEFA, ICP, GDLD, IDS: DSSI, FPN) or explicit source_id use source-scoped datasets and return sourceScoped (omits obsStatus; archives hold superseded figures).`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: {
     limit: 'per_page',
@@ -114,12 +118,38 @@ export const worldbankGetData = tool('worldbank_get_data', {
       .regex(CATALOG_FILTER_ID, SOURCE_ID_MESSAGE)
       .optional()
       .describe(
-        'Source dataset to read, subnational ones included (IDs from worldbank_list_sources); worldbank_list_countries with the same source_id lists its entity IDs. Omit for the standard endpoint with automatic fallback.',
+        'Dataset source ID (from worldbank_list_sources); worldbank_list_countries with source_id lists its entities. Omit for standard endpoint + single-ID fallback.',
       ),
     indicator_id: z
-      .string()
-      .regex(INDICATOR_ID, INDICATOR_ID_MESSAGE)
-      .describe('One indicator ID (e.g. NY.GDP.PCAP.CD), not "all" or a list.'),
+      .union([
+        z
+          .string()
+          .regex(INDICATOR_LIST_CHARS, INDICATOR_LIST_MESSAGE)
+          .refine(
+            (v) => !INDICATOR_LIST_CHARS.test(v) || hasValidIndicatorIds(v),
+            INDICATOR_LIST_MESSAGE,
+          )
+          .describe('One ID, or several in one string.'),
+        z
+          .array(
+            z
+              .string()
+              .regex(INDICATOR_ARRAY_ITEM_CHARS, INDICATOR_LIST_MESSAGE)
+              .describe('An indicator ID.'),
+          )
+          .min(1)
+          .refine(
+            (ids) =>
+              ids.length === 0 ||
+              ids.some((id) => !INDICATOR_ARRAY_ITEM_CHARS.test(id)) ||
+              hasValidIndicatorIds(ids),
+            INDICATOR_LIST_MESSAGE,
+          )
+          .describe('IDs as an array.'),
+      ])
+      .describe(
+        '1–60 indicator IDs from one source (e.g. NY.GDP.PCAP.CD), never "all". Single ID, array, or comma/semicolon/pipe list.',
+      ),
     countries: z
       .union([
         z
@@ -138,7 +168,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
           .describe('Codes as an array.'),
       ])
       .describe(
-        'ISO2 (US) or ISO3 (USA) codes, regional (EAS, SSF), income (HIC, LMC), or world (WLD) aggregates, or "all" alone for every entry. One code, an array, or codes separated by commas, semicolons, or pipes (US,JP · US;JP · US|JP), in a string or an array element. An empty or separator-only value is rejected, never read as "all".',
+        'ISO2/ISO3 codes, country names (Vietnam, South Korea, Korea, Rep.), aggregates (EAS, HIC, WLD), or "all" alone. Single value, array, or comma/semicolon/pipe list. Empty or separator-only values are rejected, never read as "all".',
       ),
     date_range: z
       .string()
@@ -154,7 +184,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
       )
       .optional()
       .describe(
-        "A period, or two of the same form joined by a colon, earliest first: years (`2020`, `2010:2023`), quarters (`2020Q1:2021Q4`), or months (`2020M01:2020M06`). On a series publishing several forms the window's form picks the periods, null-filled where the series lacks it (with a notice); on a single-form series a window at another form keeps the periods it overlaps (`2019:2021` on a quarterly series gives twelve quarters). A window outside the series returns no observations.",
+        'Period or colon range, earliest first: YYYY, YYYYQ1–Q4, or YYYYM01–M12 (e.g. 2010:2023). With finer frequency, expands span; without, multi-form series use window form (null-filled with a notice where lacked) and single-form keep overlaps. Outside-coverage windows return empty.',
       ),
     mrv: z
       .number()
@@ -183,13 +213,13 @@ export const worldbankGetData = tool('worldbank_get_data', {
       ])
       .optional()
       .describe(
-        'Period form, for series that also publish quarterly or monthly values (Global Economic Monitor): annual (default; a series with no annual periods keeps its own), quarterly, or monthly. It applies to mrv and mrnev ("monthly" with mrv 3 gives the three latest months), or alone to the whole series. A form the series lacks returns no rows, or null rows on a whole-series read from a source that null-fills it; a notice says so.',
+        'Period form for multi-frequency series: annual (default; a series with no annual periods keeps its own), quarterly, or monthly. Pairs with mrv, mrnev, matching/coarser date_range, or alone. A form the series lacks returns empty or null rows with a notice.',
       ),
     dimension_value: z
       .string()
       .optional()
       .describe(
-        'For a source-scoped indicator (the response carries sourceScoped), the value of its dataset\'s extra dimension, by id or full label, case-insensitively, ids matched first: a WDI Database Archives release ("202503" or "2025 Mar"), an ICP or Food Prices for Nutrition classification ("PPPGlob", "FPN 5.0"), a GDLD sector ("WHT"), or an International Debt Statistics counterpart area ("730" or "China"). Omit for the default, which sourceScoped.dimension reports.',
+        'Extra dimension value for source-scoped datasets (id or full label, case-insensitive, ids matched first; e.g. "202503", "PPPGlob", "730"). Omit for default (reported in sourceScoped.dimension); required for multi-ID Version sources.',
       ),
     page: z.number().int().min(1).default(1).describe('Page number, 1-based.'),
     per_page: perPageInput(MAX_OBSERVATIONS_PER_PAGE),
@@ -203,6 +233,10 @@ export const worldbankGetData = tool('worldbank_get_data', {
       .array(
         z
           .object({
+            indicatorId: z
+              .string()
+              .optional()
+              .describe('Indicator ID for this row; present when multiple indicators are queried.'),
             countryCode: z
               .string()
               .describe("ISO2 code (US; XD for High income), or a source-only entity's opaque ID."),
@@ -221,7 +255,9 @@ export const worldbankGetData = tool('worldbank_get_data', {
               ),
             obsStatus: z
               .string()
-              .describe('Observation status code flagging a data-quality note; empty when none.'),
+              .describe(
+                'Observation status code flagging a data-quality note (e.g. "F" for forecast); empty when none, or always empty on source-scoped reads.',
+              ),
             isAggregate: z.boolean().describe('True for a regional or income-group aggregate.'),
             dimension: z
               .object({
@@ -275,7 +311,17 @@ export const worldbankGetData = tool('worldbank_get_data', {
         id: z.string().describe('Indicator ID.'),
         name: z.string().describe('Indicator name.'),
       })
-      .describe('The indicator queried.'),
+      .describe('First indicator queried.'),
+    indicators: z
+      .array(
+        z
+          .object({
+            id: z.string().describe('Indicator ID.'),
+            name: z.string().describe('Indicator name.'),
+          })
+          .describe('One queried indicator.'),
+      )
+      .describe('All queried indicators, in requested order.'),
     nullCount: z.number().describe('Null values on this page.'),
   }),
 
@@ -285,7 +331,9 @@ export const worldbankGetData = tool('worldbank_get_data', {
     appliedFilters: z
       .object({
         sourceId: z.string().optional().describe('source_id requested.'),
-        indicatorId: z.string().describe('Indicator ID queried.'),
+        indicatorId: z
+          .string()
+          .describe('Indicator ID(s) queried, deduplicated and rejoined with semicolons.'),
         countries: z
           .string()
           .describe('Country codes as requested, split and rejoined with semicolons.'),
@@ -376,9 +424,9 @@ export const worldbankGetData = tool('worldbank_get_data', {
       reason: 'invalid_params',
       severity: 'notice',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'More than one of date_range, mrv, and mrnev, or frequency with date_range.',
+      when: 'More than one of date_range, mrv, and mrnev, or frequency coarser than date_range.',
       recovery:
-        "Keep one of date_range, mrv, or mrnev and remove the others: date_range for a time window, mrv for the latest periods across the countries, mrnev for each country's own latest values. Drop frequency when date_range is set: the window's own period form (2024, 2024Q1:2024Q4, 2024M01:2024M12) already picks the periods.",
+        "Keep one of date_range, mrv, or mrnev and remove the others: date_range for a time window, mrv for the latest periods across the countries, mrnev for each country's own latest values. When pairing frequency with date_range, use a matching or coarser date_range (or omit frequency).",
     },
     {
       reason: 'mixed_all_selector',
@@ -400,9 +448,24 @@ export const worldbankGetData = tool('worldbank_get_data', {
       reason: 'multiple_indicators',
       severity: 'notice',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'indicator_id is "all".',
+      when: 'indicator_id includes "all".',
       recovery:
-        'Pass a single indicator ID; use worldbank_search_indicators to find the indicator to query.',
+        'Pass 1–60 specific indicator IDs from one source; use worldbank_search_indicators to find valid IDs.',
+    },
+    {
+      reason: 'too_many_indicators',
+      severity: 'notice',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'More than 60 unique indicator_ids requested.',
+      recovery: 'Split the indicator_id list into calls of at most 60 unique IDs from one source.',
+    },
+    {
+      reason: 'multiple_sources',
+      severity: 'notice',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Multiple indicator_ids share no common source.',
+      recovery:
+        'Group indicator_ids by a shared source from the message, or query indicators from different sources in separate calls.',
     },
     {
       reason: 'indicator_not_found',
@@ -418,6 +481,14 @@ export const worldbankGetData = tool('worldbank_get_data', {
       when: 'Neither the standard data endpoint nor a source-scoped dataset can serve the indicator.',
       recovery:
         'Changing the countries, dates, or dimension_value will not help. Use worldbank_search_indicators to find another indicator for the same measure.',
+    },
+    {
+      reason: 'dimension_value_required',
+      severity: 'notice',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Multi-indicator call on a Version-dimension source omits dimension_value.',
+      recovery:
+        'Pass dimension_value (one of the release IDs listed in the message) to pin a single release across all indicators.',
     },
     {
       reason: 'unknown_dimension_value',
@@ -498,27 +569,35 @@ export const worldbankGetData = tool('worldbank_get_data', {
       );
     }
     const frequency = input.frequency || undefined;
-    if (frequency && dateRange) {
-      throw ctx.fail(
-        'invalid_params',
-        `frequency "${frequency}" cannot be combined with date_range "${dateRange}": the window's own period form picks its periods.`,
-      );
-    }
 
     /**
      * The data endpoint rejects `all` in place of an indicator with the same
      * envelope as a bad code, and the catalog lookup that places the rejection
      * finds rows for `all`, which would blame valid country codes.
      */
-    if (isAllSelector(input.indicator_id)) {
+    const rawIndicatorIds = splitIndicatorIds(input.indicator_id);
+    if (rawIndicatorIds.some(isAllSelector)) {
+      const joined = rawIndicatorIds.join(';');
       throw ctx.fail(
         'multiple_indicators',
-        `indicator_id "${input.indicator_id}" selects every indicator; the data endpoint serves one indicator per call.`,
-        { indicatorId: input.indicator_id },
+        rawIndicatorIds.length === 1
+          ? `indicator_id "${rawIndicatorIds[0]}" selects every indicator; pass 1–${MAX_INDICATORS_PER_QUERY} specific indicator IDs from one source.`
+          : `"all" cannot be used in indicator_id (${rawIndicatorIds.join(', ')}); pass 1–${MAX_INDICATORS_PER_QUERY} specific indicator IDs from one source.`,
+        { indicatorId: joined },
+      );
+    }
+    const indicatorIds = dedupeIndicatorIds(rawIndicatorIds);
+    const indicatorId = indicatorIds.join(';');
+    if (indicatorIds.length > MAX_INDICATORS_PER_QUERY) {
+      throw ctx.fail(
+        'too_many_indicators',
+        `Requested ${indicatorIds.length} unique indicator IDs; pass at most ${MAX_INDICATORS_PER_QUERY} unique IDs per call.`,
+        { indicatorId, count: indicatorIds.length, limit: MAX_INDICATORS_PER_QUERY },
       );
     }
 
-    const dimensionValue = input.dimension_value?.trim() ? input.dimension_value.trim() : undefined;
+    const sourceId = input.source_id?.trim() || undefined;
+    const dimensionValue = input.dimension_value?.trim() || undefined;
     const codes = splitCountryCodes(input.countries);
     const countryCodes = codes.join(';');
 
@@ -546,10 +625,29 @@ export const worldbankGetData = tool('worldbank_get_data', {
       }
     }
 
+    let effectiveDateRange = dateRange;
+    let rewrittenFromDateRange: string | undefined;
+    let strictFrequency = false;
+    if (frequency && dateRange) {
+      const resolved = resolveDateRangeFrequency(dateRange, FREQUENCY_FORM[frequency]);
+      if (resolved?.kind === 'coarser') {
+        const windowFrequency = FORM_FREQUENCY[resolved.windowForm];
+        throw ctx.fail(
+          'invalid_params',
+          `frequency "${frequency}" is coarser than ${windowFrequency} date_range "${dateRange}". Send date_range "${resolved.suggestedDateRange}" for ${frequency} periods, or omit frequency to keep the ${windowFrequency} window.`,
+        );
+      }
+      if (resolved?.kind === 'finer') {
+        effectiveDateRange = resolved.dateRange;
+        rewrittenFromDateRange = dateRange;
+        strictFrequency = true;
+      }
+    }
+
     ctx.log.info('Fetching indicator data', {
-      indicatorId: input.indicator_id,
+      indicatorId,
       countries: countryCodes,
-      dateRange,
+      dateRange: effectiveDateRange,
       mrv: input.mrv,
       mrnev: input.mrnev,
       frequency,
@@ -565,13 +663,15 @@ export const worldbankGetData = tool('worldbank_get_data', {
     try {
       result = await getWorldBankApiService().getData(
         {
-          indicatorId: input.indicator_id,
-          ...(input.source_id?.trim() && { sourceId: input.source_id.trim() }),
+          indicatorId,
+          indicatorIds,
+          ...(sourceId !== undefined && { sourceId }),
           countries: codes,
-          ...(dateRange !== undefined && { dateRange }),
+          ...(effectiveDateRange !== undefined && { dateRange: effectiveDateRange }),
           ...(input.mrv !== undefined && { mrv: input.mrv }),
           ...(input.mrnev !== undefined && { mrnev: input.mrnev }),
           ...(frequency !== undefined && { frequency: FREQUENCY_FORM[frequency] }),
+          ...(strictFrequency && { strictFrequency: true }),
           ...(dimensionValue !== undefined && { dimensionValue }),
           page: input.page,
           perPage: pageSize.served,
@@ -580,20 +680,18 @@ export const worldbankGetData = tool('worldbank_get_data', {
       );
     } catch (err) {
       if (err instanceof McpError) {
-        if (err.data?.reason === 'source_not_found' || err.data?.reason === 'source_not_queryable')
-          throw ctx.fail(err.data.reason, err.message, err.data);
-        const reason = err.data?.reason as string | undefined;
-        if (reason === 'indicator_not_found') {
-          throw ctx.fail('indicator_not_found', err.message, {
-            ...err.data,
-            indicatorId: input.indicator_id,
-          });
+        const reason = err.data?.reason;
+        if (reason === 'source_not_found' || reason === 'source_not_queryable') {
+          throw ctx.fail(reason, err.message, err.data);
         }
-        if (reason === 'indicator_not_queryable') {
-          throw ctx.fail('indicator_not_queryable', err.message, {
-            ...err.data,
-            indicatorId: input.indicator_id,
-          });
+        if (
+          reason === 'multiple_sources' ||
+          reason === 'indicator_not_found' ||
+          reason === 'indicator_not_queryable' ||
+          reason === 'source_scope_too_large' ||
+          reason === 'upstream_inconsistent'
+        ) {
+          throw ctx.fail(reason, err.message, { ...err.data, indicatorId });
         }
         if (reason === 'country_not_found') {
           throw ctx.fail('country_not_found', err.message, {
@@ -604,36 +702,28 @@ export const worldbankGetData = tool('worldbank_get_data', {
         if (reason === 'indicator_and_country_not_found') {
           throw ctx.fail('indicator_and_country_not_found', err.message, {
             ...err.data,
-            indicatorId: input.indicator_id,
+            indicatorId,
             countries: codes,
           });
         }
         // The ids these messages list render as code spans: the values to send back.
-        if (reason === 'unknown_dimension_value' || reason === 'ambiguous_dimension_value') {
+        if (
+          reason === 'unknown_dimension_value' ||
+          reason === 'ambiguous_dimension_value' ||
+          reason === 'dimension_value_required'
+        ) {
           throw ctx.fail(
             reason,
             err.message,
-            { ...err.data, indicatorId: input.indicator_id, dimensionValue },
+            { ...err.data, indicatorId, ...(dimensionValue !== undefined && { dimensionValue }) },
             err.literals && { literals: err.literals },
           );
         }
         if (reason === 'dimension_not_applicable') {
           throw ctx.fail('dimension_not_applicable', err.message, {
             ...err.data,
-            indicatorId: input.indicator_id,
+            indicatorId,
             dimensionValue,
-          });
-        }
-        if (reason === 'source_scope_too_large') {
-          throw ctx.fail('source_scope_too_large', err.message, {
-            ...err.data,
-            indicatorId: input.indicator_id,
-          });
-        }
-        if (reason === 'upstream_inconsistent') {
-          throw ctx.fail('upstream_inconsistent', err.message, {
-            ...err.data,
-            indicatorId: input.indicator_id,
           });
         }
       }
@@ -642,10 +732,10 @@ export const worldbankGetData = tool('worldbank_get_data', {
 
     ctx.enrich({
       appliedFilters: {
-        ...(input.source_id?.trim() && { sourceId: input.source_id.trim() }),
-        indicatorId: input.indicator_id,
+        ...(sourceId !== undefined && { sourceId }),
+        indicatorId,
         countries: countryCodes,
-        ...(dateRange !== undefined && { dateRange }),
+        ...(effectiveDateRange !== undefined && { dateRange: effectiveDateRange }),
         ...(input.mrv !== undefined && { mrv: input.mrv }),
         ...(input.mrnev !== undefined && { mrnev: input.mrnev }),
         ...(frequency !== undefined && { frequency }),
@@ -665,10 +755,20 @@ export const worldbankGetData = tool('worldbank_get_data', {
           ? `mrv=${input.mrv}`
           : undefined;
     const notices: string[] = [];
+    if (result.resolvedCountries?.length) {
+      notices.push(
+        `${result.resolvedCountries.map(({ input: raw, code }) => `"${raw}" resolved as ${code}`).join('; ')}.`,
+      );
+    }
+    if (rewrittenFromDateRange && effectiveDateRange && frequency) {
+      notices.push(
+        `Expanded date_range "${rewrittenFromDateRange}" to "${effectiveDateRange}" for frequency "${frequency}".`,
+      );
+    }
     const published = (result.periodForms ?? []).map((form) => FORM_FREQUENCY[form]);
     if (result.overlapCheckUnavailable) {
       notices.push(
-        `The World Bank returned no rows for "${dateRange}". It could not check overlapping periods at another frequency. Repeat the same call to check coverage.`,
+        `The World Bank returned no rows for "${effectiveDateRange}". It could not check overlapping periods at another frequency. Repeat the same call to check coverage.`,
       );
     } else if (
       result.total === 0 &&
@@ -680,7 +780,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
         `"${result.indicator.id}" publishes no ${frequency} periods — only ${published.join(' and ')} ones — ` +
           `so frequency "${frequency}" has nothing to return. Use frequency "${published[0]}", or omit frequency.`,
       );
-    } else if (result.total === 0 && frequency) {
+    } else if (result.total === 0 && frequency && !effectiveDateRange) {
       const others = FREQUENCIES.filter((f) => f !== frequency).map((f) => `"${f}"`);
       notices.push(
         `No requested country has a ${frequency} value in this series, which may not publish ${frequency} figures at all. ` +
@@ -689,7 +789,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
     } else if (result.total === 0) {
       notices.push(
         result.dateFilterDropped
-          ? `No observations fall inside date_range "${dateRange}", though the series does carry data outside it. ` +
+          ? `No observations fall inside date_range "${effectiveDateRange}", though the series does carry data outside it. ` +
               "Broaden date_range or use mrnev to fetch each country's latest available values."
           : latest
             ? `No requested country has a value anywhere in this series, so ${latest} had nothing to select. ` +
@@ -708,13 +808,30 @@ export const worldbankGetData = tool('worldbank_get_data', {
         }),
       );
     }
-    const allNull = dateRange && result.allNull ? allNullWindowNotice(dateRange) : undefined;
+    const requestedForm = effectiveDateRange
+      ? periodForm(effectiveDateRange.split(':')[0] ?? '')
+      : undefined;
+    const rowsMatchRequestedForm =
+      requestedForm !== undefined &&
+      (result.data.length > 0
+        ? result.data.some((row) => periodForm(row.date) === requestedForm)
+        : (result.periodForms ?? []).includes(requestedForm));
+    const allNull =
+      effectiveDateRange && result.allNull && rowsMatchRequestedForm
+        ? allNullWindowNotice(effectiveDateRange)
+        : undefined;
     if (allNull) notices.push(allNull);
     /**
      * A source that null-fills a form a series lacks (Global Economic Monitor)
      * answers a whole-series read at that form with null rows rather than none.
      */
-    if (frequency && !latest && result.data.length > 0 && result.nullCount === result.data.length) {
+    if (
+      frequency &&
+      !latest &&
+      !effectiveDateRange &&
+      result.data.length > 0 &&
+      result.nullCount === result.data.length
+    ) {
       const others = FREQUENCIES.filter((f) => f !== frequency).map((f) => `"${f}"`);
       notices.push(
         `Every observation on this page is null: this series may not publish ${frequency} values, or none for these countries at these periods. ` +
@@ -736,10 +853,35 @@ export const worldbankGetData = tool('worldbank_get_data', {
           `${uncovered.length === 1 ? 'that code was' : 'those codes were'} left out of the query.`,
       );
     }
-    if (result.missingLatestCodes?.length) {
+    const skipMissing =
+      result.overlapCheckUnavailable ||
+      (result.total === 0 &&
+        frequency !== undefined &&
+        published.length > 0 &&
+        !published.includes(frequency));
+    if (!skipMissing && result.missingCountries?.length) {
+      notices.push(`No observations returned for ${result.missingCountries.join(', ')}.`);
+    }
+    if (!skipMissing && result.missingLatestCodes?.length) {
       notices.push(`No non-null value selected for ${result.missingLatestCodes.join(', ')}.`);
     }
-    if (result.unresolvedLatestCodes?.length) {
+    if (!skipMissing && result.missingByIndicator?.length) {
+      for (const gap of result.missingByIndicator) {
+        if (gap.missingCountries?.length) {
+          notices.push(
+            `No observations returned for ${gap.missingCountries.join(', ')} in ${gap.indicatorId}.`,
+          );
+        } else if (!gap.missingLatestCodes?.length) {
+          notices.push(`No observations returned for ${gap.indicatorId}.`);
+        }
+        if (gap.missingLatestCodes?.length) {
+          notices.push(
+            `No non-null value selected for ${gap.missingLatestCodes.join(', ')} in ${gap.indicatorId}.`,
+          );
+        }
+      }
+    }
+    if (!skipMissing && result.unresolvedLatestCodes?.length) {
       notices.push(
         `Could not check ${result.unresolvedLatestCodes.join(', ')} against the selected values because the country index was unavailable.`,
       );
@@ -749,6 +891,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
     return {
       data: result.data,
       indicator: result.indicator,
+      indicators: result.indicators,
       nullCount: result.nullCount,
       ...(result.sourceId !== undefined && { sourceId: result.sourceId }),
       ...(result.sourceScoped && { sourceScoped: result.sourceScoped }),
@@ -756,10 +899,27 @@ export const worldbankGetData = tool('worldbank_get_data', {
   },
 
   format: (result) => {
-    const lines: string[] = [
-      escapeMarkdownInline(result.indicator.name || result.indicator.id),
-      `**ID:** ${escapeMarkdownInline(result.indicator.id)} | **Null values this page:** ${result.nullCount}\n`,
-    ];
+    const isMulti = result.indicators.length > 1 || result.data.some((d) => d.indicatorId);
+    const headerIndicators = result.indicators.some(
+      (ind) => ind.id === result.indicator.id && ind.name === result.indicator.name,
+    )
+      ? result.indicators
+      : [result.indicator, ...result.indicators];
+    const lines: string[] = isMulti
+      ? [
+          `**Indicators (${result.indicators.length}):** ${headerIndicators
+            .map((ind) =>
+              ind.name
+                ? `${escapeMarkdownInline(ind.name)} (${escapeMarkdownInline(ind.id)})`
+                : escapeMarkdownInline(ind.id),
+            )
+            .join('; ')}`,
+          `**Null values this page:** ${result.nullCount}\n`,
+        ]
+      : [
+          escapeMarkdownInline(result.indicator.name || result.indicator.id),
+          `**ID:** ${escapeMarkdownInline(result.indicator.id)} | **Null values this page:** ${result.nullCount}\n`,
+        ];
 
     const scoped = result.sourceScoped;
     if (result.sourceId !== undefined)
@@ -772,17 +932,8 @@ export const worldbankGetData = tool('worldbank_get_data', {
     }
     const pinnedId = scoped?.dimension?.id;
 
-    // Group by country for readability
     type Row = (typeof result.data)[number];
-    const byCountry = new Map<string, [Row, ...Row[]]>();
-    for (const d of result.data) {
-      const key = JSON.stringify([d.countryCode, d.countryName]);
-      const bucket = byCountry.get(key);
-      if (bucket) bucket.push(d);
-      else byCountry.set(key, [d]);
-    }
-
-    for (const rows of byCountry.values()) {
+    const renderCountryGroup = (rows: [Row, ...Row[]]) => {
       const { countryCode: code, countryName: name, isAggregate, countryIso3: iso3 } = rows[0];
       const aggTag = isAggregate ? ' [Aggregate]' : '';
       const iso3Str = iso3 ? ` / ${escapeMarkdownInline(iso3)}` : '';
@@ -800,6 +951,40 @@ export const worldbankGetData = tool('worldbank_get_data', {
             : '';
         lines.push(`- **${escapeMarkdownInline(row.date)}:** ${valStr}${dimensionStr}${statusStr}`);
       }
+    };
+
+    const renderByCountry = (rows: readonly Row[]) => {
+      const byCountry = new Map<string, [Row, ...Row[]]>();
+      for (const d of rows) {
+        const key = JSON.stringify([d.countryCode, d.countryName]);
+        const bucket = byCountry.get(key);
+        if (bucket) bucket.push(d);
+        else byCountry.set(key, [d]);
+      }
+      for (const group of byCountry.values()) renderCountryGroup(group);
+    };
+
+    if (isMulti) {
+      const nameById = new Map(result.indicators.map((ind) => [ind.id.toLowerCase(), ind.name]));
+      const byIndicator = new Map<string, [Row, ...Row[]]>();
+      for (const d of result.data) {
+        const key = d.indicatorId ?? result.indicator.id;
+        const bucket = byIndicator.get(key);
+        if (bucket) bucket.push(d);
+        else byIndicator.set(key, [d]);
+      }
+      for (const [indId, indRows] of byIndicator) {
+        const indName = nameById.get(indId.toLowerCase());
+        lines.push(
+          indName
+            ? `### ${escapeMarkdownInline(indName)} (${escapeMarkdownInline(indId)})`
+            : `### ${escapeMarkdownInline(indId)}`,
+        );
+        renderByCountry(indRows);
+      }
+    } else {
+      // Group by country for readability
+      renderByCountry(result.data);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

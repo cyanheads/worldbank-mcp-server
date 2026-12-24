@@ -16,7 +16,14 @@ vi.mock('@/services/worldbank/worldbank-service.js', () => ({
 const mockIndicator = {
   id: 'NY.GDP.PCAP.CD',
   name: 'GDP per capita (current US$)',
-  unit: 'US$',
+  unit: 'current US$',
+  aggregationMethod: 'Weighted average',
+  periodicity: 'Annual',
+  referencePeriod: '1960-2025',
+  license: 'CC BY-4.0',
+  methodology: null as string | null,
+  limitations: null as string | null,
+  otherNotes: null as string | null,
   sourceId: '2',
   sourceName: 'World Development Indicators',
   sourceNote: 'GDP per capita is gross domestic product divided by midyear population.',
@@ -81,9 +88,94 @@ describe('worldbankGetIndicator', () => {
     expect(result).toMatchObject({
       id: 'NY.GDP.PCAP.CD',
       name: 'GDP per capita (current US$)',
-      unit: 'US$',
+      unit: 'current US$',
+      aggregationMethod: 'Weighted average',
+      periodicity: 'Annual',
+      referencePeriod: '1960-2025',
+      license: 'CC BY-4.0',
+      methodology: null,
+      limitations: null,
+      otherNotes: null,
     });
     expect(result.topics).toHaveLength(2);
+  });
+
+  it('forwards include_methodology=true and renders methodology, limitations, and otherNotes on both surfaces', async () => {
+    const getIndicator = vi.fn().mockResolvedValue({
+      ...mockIndicator,
+      id: 'SI.POV.GINI',
+      name: 'Gini index',
+      unit: '%',
+      aggregationMethod: 'NA',
+      referencePeriod: '1963-2025',
+      methodology: 'Methodology: Lorenz curve area.',
+      limitations: 'Not additive across groups.',
+      otherNotes: 'Draws on >2000 household surveys.',
+    });
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({ getIndicator } as never);
+
+    const { worldbankGetIndicator } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js'
+    );
+    const result = await runToolContract(
+      worldbankGetIndicator,
+      { indicator_id: 'SI.POV.GINI', include_methodology: true },
+      { context: { errors: worldbankGetIndicator.errors } },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(getIndicator.mock.calls[0]?.[2]).toEqual({ includeMethodology: true });
+    expect(result.structuredContent).toMatchObject({
+      id: 'SI.POV.GINI',
+      unit: '%',
+      aggregationMethod: 'NA',
+      periodicity: 'Annual',
+      referencePeriod: '1963-2025',
+      license: 'CC BY-4.0',
+      methodology: 'Methodology: Lorenz curve area.',
+      limitations: 'Not additive across groups.',
+      otherNotes: 'Draws on >2000 household surveys.',
+    });
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    expect(text).toContain('**Unit:** %');
+    expect(text).toContain('**Aggregation Method:** NA');
+    expect(text).toContain('**Periodicity:** Annual');
+    expect(text).toContain('**Reference Period:** 1963-2025');
+    expect(text).toContain('**License:** CC BY-4.0');
+    expect(text).toContain('**Methodology:**\nMethodology: Lorenz curve area.');
+    expect(text).toContain('**Limitations:**\nNot additive across groups.');
+    expect(text).toContain('**Other Notes:**\nDraws on >2000 household surveys.');
+  });
+
+  it('surfaces metadataNotice via enrichment notice on both surfaces without leaking it into domain fields', async () => {
+    const notice =
+      'Series metadata could not be read from the World Bank API; unit, aggregationMethod, periodicity, referencePeriod, and license were left at their catalog defaults.';
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({
+      getIndicator: vi.fn().mockResolvedValue({
+        ...mockIndicator,
+        unit: '',
+        aggregationMethod: null,
+        periodicity: null,
+        referencePeriod: null,
+        license: null,
+        metadataNotice: notice,
+      }),
+    } as never);
+
+    const { worldbankGetIndicator } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js'
+    );
+    const result = await runToolContract(
+      worldbankGetIndicator,
+      { indicator_id: 'SI.POV.GINI' },
+      { context: { errors: worldbankGetIndicator.errors } },
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ notice });
+    expect(result.structuredContent).not.toHaveProperty('metadataNotice');
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    expect(text).toContain(`**Notice:** ${notice}`);
   });
 
   it('throws indicator_not_found for invalid ID', async () => {
@@ -137,13 +229,20 @@ describe('worldbankGetIndicator', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('NY.GDP.PCAP.CD');
     expect(text).toContain('GDP per capita (current US$)');
-    expect(text).toContain('US$');
+    expect(text).toContain('current US$');
+    expect(text).toContain('**Aggregation Method:** Weighted average');
+    expect(text).toContain('**Periodicity:** Annual');
+    expect(text).toContain('**Reference Period:** 1960-2025');
+    expect(text).toContain('**License:** CC BY-4.0');
     expect(text).toContain('World Development Indicators');
     expect(text).toContain('World Bank national accounts data');
     // Topics render with both name and ID
     expect(text).toContain('Economy & Growth (3)');
     expect(text).toContain('Private Sector (19)');
     expect(text).toContain('GDP per capita is gross domestic product');
+    expect(text).not.toContain('**Methodology:**');
+    expect(text).not.toContain('**Limitations:**');
+    expect(text).not.toContain('**Other Notes:**');
   });
 
   // ─── Zod input validation ─────────────────────────────────────────────────

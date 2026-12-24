@@ -60,7 +60,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
       .string()
       .optional()
       .describe(
-        'Text whose every word must appear in an entry\'s id and name together, ignoring case, diacritics, punctuation, and order; a word may be part of a longer one ("nairobi kenya" matches KEN_Nairobi_Province_KE.NP_51328_KEN004). Aggregates match only with include_aggregates=true. Applied before paging, so the totals count matches; one with no letter or digit is ignored.',
+        'Matches entries whose id and name contain every word (case-, diacritic-, punctuation-, and order-insensitive; substring words allowed), plus compact country names (Vietnam) and common aliases (South Korea). Aggregates match only with include_aggregates=true. Applied before paging; wordless values are ignored.',
       ),
     page: z.number().int().min(1).default(1).describe('Page number, 1-based.'),
     per_page: perPageInput(MAX_COUNTRIES_PER_PAGE),

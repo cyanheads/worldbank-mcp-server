@@ -10,6 +10,7 @@ import { worldbankGetCountry } from '@/mcp-server/tools/definitions/worldbank-ge
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
 import { worldbankGetIndicator } from '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js';
 import { worldbankGetPoverty } from '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js';
+import { worldbankGetProjectDocuments } from '@/mcp-server/tools/definitions/worldbank-get-project-documents.tool.js';
 import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 import { worldbankListSources } from '@/mcp-server/tools/definitions/worldbank-list-sources.tool.js';
 import { worldbankListTopics } from '@/mcp-server/tools/definitions/worldbank-list-topics.tool.js';
@@ -24,8 +25,11 @@ const cases: Array<[AnyToolDefinition, string[], string[]]> = [
       'mixed_all_selector',
       'reversed_date_range',
       'multiple_indicators',
+      'too_many_indicators',
+      'multiple_sources',
       'indicator_not_found',
       'indicator_not_queryable',
+      'dimension_value_required',
       'source_not_found',
       'source_not_queryable',
       'unknown_dimension_value',
@@ -63,6 +67,11 @@ const cases: Array<[AnyToolDefinition, string[], string[]]> = [
       'invalid_theme_name',
       'page_out_of_range',
     ],
+    ['upstream_unavailable', 'upstream_timeout'],
+  ],
+  [
+    worldbankGetProjectDocuments,
+    ['invalid_document_type', 'page_out_of_range'],
     ['upstream_unavailable', 'upstream_timeout'],
   ],
   [
@@ -148,7 +157,9 @@ describe('tool error severity', () => {
                 ? { indicator_id: 'SP.POP.TOTL' }
                 : definition === worldbankGetPoverty
                   ? { countries: 'USA' }
-                  : {};
+                  : definition === worldbankGetProjectDocuments
+                    ? { project_ids: ['P146330'] }
+                    : {};
         const before = await runToolContract(
           {
             ...fixture,

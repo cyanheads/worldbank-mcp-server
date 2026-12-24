@@ -10,6 +10,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import ratingsAndCostsCapture from './fixtures/ratings-and-costs.json' with { type: 'json' };
 import socialUnionCapture from './fixtures/social-union.json' with { type: 'json' };
 import themeListsCapture from './fixtures/theme-lists.json' with { type: 'json' };
 
@@ -203,6 +204,7 @@ describe('ProjectsService', () => {
       'impagency',
       'regionname',
       'boardapprovaldate',
+      'loan_effective_date',
       'closingdate',
       'curr_project_cost',
       'curr_total_commitment',
@@ -211,6 +213,8 @@ describe('ProjectsService', () => {
       'grantamt',
       'esrc_ovrl_risk_rate',
       'parentprojid',
+      'isr_ratings',
+      'ieg_ratings',
       'projectfinancialtype',
       'major_sectors',
       'project_abstract',
@@ -323,6 +327,7 @@ describe('ProjectsService', () => {
       implementingAgency: null,
       // The timestamp is narrowed to the calendar day the tool's own filters use.
       boardApprovalDate: '2024-06-28',
+      effectiveDate: null,
       closingDate: '2029-12-31',
       projectCost: null,
       totalCommitment: 41_800_000,
@@ -332,6 +337,8 @@ describe('ProjectsService', () => {
       financialTypes: ['IBRD', 'Other'],
       esRiskRating: null,
       parentProjectId: null,
+      ratings: null,
+      evaluation: null,
       majorSectors: ['Health', 'Education'],
       // Flattened in upstream order, each beside the major sector it sits under.
       sectors: [
@@ -356,6 +363,7 @@ describe('ProjectsService', () => {
       'borrower',
       'implementingAgency',
       'boardApprovalDate',
+      'effectiveDate',
       'closingDate',
       'projectCost',
       'totalCommitment',
@@ -365,6 +373,8 @@ describe('ProjectsService', () => {
       'financialTypes',
       'esRiskRating',
       'parentProjectId',
+      'ratings',
+      'evaluation',
       'majorSectors',
       'sectors',
       'themes',
@@ -423,6 +433,194 @@ describe('ProjectsService', () => {
       null,
       0,
     ]);
+  });
+
+  it('normalizes zero curr_project_cost sentinels to null while keeping commitment and grant zeros', async () => {
+    mockBody(
+      envelope([
+        rawProject('P100', { curr_project_cost: '0' }),
+        rawProject('P200', { curr_project_cost: '0.00' }),
+        rawProject('P300', { curr_project_cost: 0 as unknown as string }),
+        rawProject('P400', { curr_project_cost: ' 0 ' }),
+        rawProject('P500', { curr_project_cost: '' }),
+        rawProject('P600', { curr_project_cost: '25000000' }),
+      ]),
+    );
+
+    const result = await service.searchProjects(baseOpts, createMockContext());
+
+    expect(result.projects.map((project) => project.projectCost)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      null,
+      25_000_000,
+    ]);
+    // Published zeros on commitment and grant components stay 0.
+    expect(result.projects[0]).toMatchObject({ idaCommitment: 0, grantAmount: 0 });
+  });
+
+  it('replays captured zero-cost operations and ratings/evaluation records accurately', async () => {
+    mockBody(JSON.stringify(ratingsAndCostsCapture));
+    const result = await service.searchProjects(baseOpts, createMockContext());
+    const byId = new Map(result.projects.map((project) => [project.id, project]));
+
+    // #116: zero curr_project_cost normalizes to null while component zeros remain 0.
+    expect(byId.get('P519330')).toMatchObject({
+      projectCost: null,
+      totalCommitment: 446_000_000,
+      ibrdCommitment: 0,
+      idaCommitment: 70_000_000,
+      grantAmount: 376_000_000,
+    });
+    expect(byId.get('P518981')).toMatchObject({
+      projectCost: null,
+      totalCommitment: 20_000_000,
+      ibrdCommitment: 0,
+      idaCommitment: 20_000_000,
+      grantAmount: 0,
+    });
+    expect(byId.get('P181737')).toMatchObject({
+      projectCost: null,
+      totalCommitment: null,
+    });
+
+    // #118: standard ISR + single IEG + effective date (P161885).
+    expect(byId.get('P161885')).toMatchObject({
+      effectiveDate: '2019-06-10',
+      ratings: {
+        implementationProgress: ['Satisfactory'],
+        developmentObjective: ['Satisfactory'],
+        ratedOn: '2024-12-30',
+      },
+      evaluation: {
+        outcome: 'Moderately Satisfactory',
+        evaluatedOn: '2025-11-21',
+      },
+    });
+
+    // #118: conflicting code-10 values preserved in order, duplicate code-5 collapsed (P180231).
+    expect(byId.get('P180231')).toMatchObject({
+      effectiveDate: '2023-02-20',
+      ratings: {
+        implementationProgress: ['Moderately Satisfactory', 'Satisfactory'],
+        developmentObjective: ['Satisfactory'],
+        ratedOn: '2025-06-30',
+      },
+      evaluation: {
+        outcome: 'Satisfactory',
+        evaluatedOn: '2026-09-08',
+      },
+    });
+
+    // #118: code 10 present without code 5 (P117081 has code 6 instead).
+    expect(byId.get('P117081')).toMatchObject({
+      effectiveDate: '2011-10-21',
+      ratings: {
+        implementationProgress: ['Satisfactory'],
+        developmentObjective: [],
+        ratedOn: '2015-10-06',
+      },
+      evaluation: {
+        outcome: 'Moderately Satisfactory',
+        evaluatedOn: '2017-03-02',
+      },
+    });
+
+    // #118: multi-entry ieg_ratings picks latest PAR (2020-01-16) over earlier ES (2017-09-25).
+    expect(byId.get('P120125')).toMatchObject({
+      effectiveDate: '2011-09-05',
+      ratings: {
+        implementationProgress: ['Satisfactory'],
+        developmentObjective: ['Moderately Satisfactory'],
+        ratedOn: '2016-11-19',
+      },
+      evaluation: {
+        outcome: 'Moderately Unsatisfactory',
+        evaluatedOn: '2020-01-16',
+      },
+    });
+
+    // #118: unrated Pipeline operation reports null across all three fields.
+    expect(byId.get('P508686')).toMatchObject({
+      effectiveDate: null,
+      ratings: null,
+      evaluation: null,
+    });
+  });
+
+  it('handles ratings, evaluation, and effectiveDate edge cases cleanly', async () => {
+    mockBody(
+      envelope([
+        // Code 5 only (no code 10), timestamp loan_effective_date, reverse-chronological ieg_ratings.
+        rawProject('P101', {
+          loan_effective_date: '2019-06-10T00:00:00Z',
+          isr_ratings: [
+            { code: '5', name: 'PDO', isr_date: '2024-01-15T00:00:00Z', value: 'Satisfactory' },
+          ],
+          ieg_ratings: [
+            { evaldate: '2022-05-01T00:00:00Z', outcome: 'Satisfactory', evaltype: 'PAR' },
+            { evaldate: '2020-01-10', outcome: 'Unsatisfactory', evaltype: 'ES' },
+          ],
+        }),
+        // Non-10/5 codes only -> ratings null; tied evaldate -> last entry wins.
+        rawProject('P102', {
+          isr_ratings: [
+            { code: '18', name: 'FM', isr_date: '2024-01-15', value: 'Satisfactory' },
+            { code: '6', name: 'GEO', isr_date: '2024-01-15', value: 'Satisfactory' },
+          ],
+          ieg_ratings: [
+            { evaldate: '2021-06-01', outcome: 'Moderately Satisfactory', evaltype: 'ES' },
+            { evaldate: '2021-06-01', outcome: 'Moderately Unsatisfactory', evaltype: 'PAR' },
+          ],
+        }),
+        // Dated entry beats undated entry; empty/null stub entries yield null.
+        rawProject('P103', {
+          isr_ratings: [
+            { code: '10', name: 'IP', isr_date: null, value: 'Moderately Satisfactory' },
+          ],
+          ieg_ratings: [
+            { evaldate: '2020-03-01', outcome: 'Satisfactory' },
+            { evaldate: null, outcome: 'Undated Entry' },
+          ],
+        }),
+        rawProject('P104', {
+          loan_effective_date: '   ',
+          isr_ratings: [],
+          ieg_ratings: [{ evaldate: null, outcome: null }],
+        }),
+      ]),
+    );
+
+    const result = await service.searchProjects(baseOpts, createMockContext());
+
+    expect(result.projects[0]).toMatchObject({
+      effectiveDate: '2019-06-10',
+      ratings: {
+        implementationProgress: [],
+        developmentObjective: ['Satisfactory'],
+        ratedOn: '2024-01-15',
+      },
+      evaluation: { outcome: 'Satisfactory', evaluatedOn: '2022-05-01' },
+    });
+    expect(result.projects[1]).toMatchObject({
+      ratings: null,
+      evaluation: { outcome: 'Moderately Unsatisfactory', evaluatedOn: '2021-06-01' },
+    });
+    expect(result.projects[2]).toMatchObject({
+      ratings: {
+        implementationProgress: ['Moderately Satisfactory'],
+        developmentObjective: [],
+        ratedOn: null,
+      },
+      evaluation: { outcome: 'Satisfactory', evaluatedOn: '2020-03-01' },
+    });
+    expect(result.projects[3]).toMatchObject({
+      effectiveDate: null,
+      ratings: null,
+      evaluation: null,
+    });
   });
 
   // ─── Commitment amounts ───────────────────────────────────────────────────
