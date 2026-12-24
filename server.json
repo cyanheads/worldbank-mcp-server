@@ -50,6 +50,13 @@
           "default": "https://search.worldbank.org/api/v3"
         },
         {
+          "name": "WORLDBANK_DOCUMENTS_BASE_URL",
+          "description": "World Bank Documents & Reports (WDS) API base URL override.",
+          "format": "string",
+          "isRequired": false,
+          "default": "https://search.worldbank.org/api/v2"
+        },
+        {
           "name": "WORLDBANK_DEFAULT_PER_PAGE",
           "description": "Default page size for list, search, and data operations.",
           "format": "string",
@@ -143,6 +150,13 @@
           "format": "string",
           "isRequired": false,
           "default": "https://search.worldbank.org/api/v3"
+        },
+        {
+          "name": "WORLDBANK_DOCUMENTS_BASE_URL",
+          "description": "World Bank Documents & Reports (WDS) API base URL override.",
+          "format": "string",
+          "isRequired": false,
+          "default": "https://search.worldbank.org/api/v2"
         },
         {
           "name": "WORLDBANK_DEFAULT_PER_PAGE",

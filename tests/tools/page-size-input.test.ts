@@ -15,6 +15,7 @@ import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
 import { worldbankGetPoverty } from '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js';
+import { worldbankGetProjectDocuments } from '@/mcp-server/tools/definitions/worldbank-get-project-documents.tool.js';
 import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 import { worldbankListSources } from '@/mcp-server/tools/definitions/worldbank-list-sources.tool.js';
 import { worldbankSearchIndicators } from '@/mcp-server/tools/definitions/worldbank-search-indicators.tool.js';
@@ -41,6 +42,7 @@ const services = vi.hoisted(() => ({
   getData: vi.fn(async (opts: { indicatorId: string; page: number; perPage: number }) => ({
     data: [],
     indicator: { id: opts.indicatorId, name: 'Population, total' },
+    indicators: [{ id: opts.indicatorId, name: 'Population, total' }],
     total: 0,
     page: opts.page,
     pages: 1,
@@ -88,6 +90,13 @@ const services = vi.hoisted(() => ({
     perPage: opts.perPage,
     countryOnlyTotal: null,
   })),
+  getProjectDocuments: vi.fn(async (opts: { page: number; perPage: number }) => ({
+    documents: [],
+    total: 0,
+    page: opts.page,
+    pages: 1,
+    perPage: opts.perPage,
+  })),
 }));
 vi.mock('@/services/worldbank/worldbank-service.js', () => ({
   getWorldBankApiService: () => services,
@@ -95,6 +104,10 @@ vi.mock('@/services/worldbank/worldbank-service.js', () => ({
 vi.mock('@/services/pip/pip-service.js', () => ({ getPipService: () => services }));
 vi.mock('@/services/projects/projects-service.js', () => ({
   getProjectsService: () => services,
+}));
+vi.mock('@/services/documents/documents-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/documents/documents-service.js')>()),
+  getDocumentsService: () => services,
 }));
 
 /** The counters created at import, read before any test clears mock state. */
@@ -293,6 +306,16 @@ const TOOLS = [
     trailer: 'include_abstract=false, include_themes=false, page=1',
     empty:
       'No project matches this search. Filters combine by AND and match exactly. Widen the date window, add statuses, or drop words from the query, which requires every word to appear.',
+  },
+  {
+    tool: worldbankGetProjectDocuments,
+    cap: 1000,
+    args: { project_ids: ['P146330'] },
+    sent: () => services.getProjectDocuments.mock.calls[0]?.[0].perPage,
+    filters: { projectIds: ['P146330'], page: 1 },
+    trailer: 'project_ids=P146330, page=1',
+    empty:
+      'No disclosed documents found for project_ids (P146330). Verify the project IDs with worldbank_search_projects.',
   },
   {
     tool: worldbankSearchIndicators,

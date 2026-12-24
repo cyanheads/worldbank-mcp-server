@@ -26,6 +26,10 @@ export const CALL_DEADLINE_MS = 50_000;
  */
 const SPENT_MS = 1;
 
+/** Recovery hint carried on a WDS call-deadline expiry. */
+export const DOCUMENTS_TIMEOUT_HINT =
+  'Retry the call shortly, or narrow the request so the World Bank Documents & Reports API has less to return.';
+
 /**
  * The upstreams a call spends its deadline on: the name the expiry and the retry
  * label carry, and the recovery its expiry offers. Each hint claims only what is
@@ -46,6 +50,11 @@ const UPSTREAMS = {
   projects: {
     name: 'World Bank Projects API',
     hint: 'Retry the call shortly, or narrow the request so the World Bank Projects API has less to return.',
+  },
+  /** Unmeasured, so no cache claim. */
+  documents: {
+    name: 'World Bank Documents & Reports API',
+    hint: DOCUMENTS_TIMEOUT_HINT,
   },
 } as const;
 

@@ -6,7 +6,10 @@
 import { createInMemoryStorage } from '@cyanheads/mcp-ts-core/testing';
 import { expect, it, vi } from 'vitest';
 
-type AppOptions = { setup: (core: { config: unknown; storage: unknown }) => void };
+type AppOptions = {
+  usageReporting?: { endpoint: string };
+  setup: (core: { config: unknown; storage: unknown }) => void;
+};
 
 const app = vi.hoisted(() => ({ options: undefined as AppOptions | undefined }));
 vi.mock('@cyanheads/mcp-ts-core', async (importOriginal) => ({
@@ -16,7 +19,12 @@ vi.mock('@cyanheads/mcp-ts-core', async (importOriginal) => ({
   }),
 }));
 
-const inits = vi.hoisted(() => ({ worldbank: vi.fn(), pip: vi.fn(), projects: vi.fn() }));
+const inits = vi.hoisted(() => ({
+  worldbank: vi.fn(),
+  pip: vi.fn(),
+  projects: vi.fn(),
+  documents: vi.fn(),
+}));
 vi.mock('@/services/worldbank/worldbank-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/worldbank/worldbank-service.js')>()),
   initWorldBankApiService: inits.worldbank,
@@ -29,6 +37,10 @@ vi.mock('@/services/projects/projects-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/projects/projects-service.js')>()),
   initProjectsService: inits.projects,
 }));
+vi.mock('@/services/documents/documents-service.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/documents/documents-service.js')>()),
+  initDocumentsService: inits.documents,
+}));
 
 it('stops setup on an invalid WORLDBANK_CLAMP_LIMITS before initializing any service', async () => {
   vi.stubEnv('WORLDBANK_CLAMP_LIMITS', 'maybe');
@@ -40,5 +52,25 @@ it('stops setup on an invalid WORLDBANK_CLAMP_LIMITS before initializing any ser
   expect(inits.worldbank).not.toHaveBeenCalled();
   expect(inits.pip).not.toHaveBeenCalled();
   expect(inits.projects).not.toHaveBeenCalled();
+  expect(inits.documents).not.toHaveBeenCalled();
   vi.unstubAllEnvs();
+});
+
+it('initializes all four domain services on valid configuration', async () => {
+  await import('@/index.js');
+  const storage = createInMemoryStorage();
+  app.options?.setup({ config: {}, storage });
+
+  expect(inits.worldbank).toHaveBeenCalledTimes(1);
+  expect(inits.pip).toHaveBeenCalledTimes(1);
+  expect(inits.projects).toHaveBeenCalledTimes(1);
+  expect(inits.documents).toHaveBeenCalledTimes(1);
+});
+
+it('wires opt-in usage reporting to the telemetry receiver', async () => {
+  await import('@/index.js');
+
+  expect(app.options?.usageReporting).toEqual({
+    endpoint: 'https://telemetry.cyanheads.com/v1/reports',
+  });
 });

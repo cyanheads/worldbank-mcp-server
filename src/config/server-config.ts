@@ -19,6 +19,10 @@ const ServerConfigSchema = z.object({
     .string()
     .default('https://search.worldbank.org/api/v3')
     .describe('World Bank Projects API base URL.'),
+  documentsBaseUrl: z
+    .string()
+    .default('https://search.worldbank.org/api/v2')
+    .describe('World Bank Documents & Reports (WDS) API base URL.'),
   defaultPerPage: z.coerce
     .number()
     .int()
@@ -48,6 +52,7 @@ export function getServerConfig() {
     apiBaseUrl: 'WORLDBANK_API_BASE_URL',
     pipBaseUrl: 'WORLDBANK_PIP_BASE_URL',
     projectsBaseUrl: 'WORLDBANK_PROJECTS_BASE_URL',
+    documentsBaseUrl: 'WORLDBANK_DOCUMENTS_BASE_URL',
     defaultPerPage: 'WORLDBANK_DEFAULT_PER_PAGE',
     clampLimits: 'WORLDBANK_CLAMP_LIMITS',
     catalogCacheTtlMs: 'WORLDBANK_CATALOG_CACHE_TTL_MS',
