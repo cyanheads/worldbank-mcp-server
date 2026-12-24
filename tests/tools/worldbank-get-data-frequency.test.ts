@@ -538,13 +538,13 @@ describe('behaviour without frequency', () => {
     async (failure) => {
       fetchMock.mockImplementation(async (input) => {
         const url = new URL(String(input));
+        dataRequests.push(url);
         if (url.searchParams.get('date') === '1900') {
           return Response.json([
             { page: 1, pages: 0, total: 0, sourceid: '2', lastupdated: '2026-11-01' },
             [],
           ]);
         }
-        expect(url.searchParams.get('date')).toBe('1900Q1');
         if (failure === 'forbidden') return new Response('', { status: 403 });
         if (failure === 'malformed') return new Response('{');
         return Response.json([{ message: [{ id: '120', value: 'Invalid value' }] }]);
@@ -554,6 +554,7 @@ describe('behaviour without frequency', () => {
         indicator_id: 'NY.GDP.MKTP.CD',
         date_range: '1900',
       });
+      expect(dates()).toEqual(['1900', '1900', '1900Q1']);
       expect(structured).toMatchObject({
         data: [],
         totalCount: 0,
