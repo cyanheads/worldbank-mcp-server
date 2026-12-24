@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-23
+
+Add worldbank_get_project_documents, multi-indicator data reads, country name resolution, expanded indicator and project metadata, opt-in usage reports, and coverage and query fixes.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-11-27
 
 Recover overlapping indicator periods, find welfare thresholds for a population share, and filter projects by risk or parent ID.
@@ -64,7 +68,7 @@ worldbank_get_poverty gains a ppp_version selector, response-size caps land on w
 
 ## [0.3.4](changelog/0.3.x/0.3.4.md) — 2026-09-12
 
-Single-item lookups reject \"all\" and code lists, worldbank_search_indicators combines topic and source filters and rejects punctuation-only queries, and provider HTML is removed from indicator source notes.
+Single-item lookups reject "all" and code lists, worldbank_search_indicators combines topic and source filters and rejects punctuation-only queries, and provider HTML is removed from indicator source notes.
 
 ## [0.3.3](changelog/0.3.x/0.3.3.md) — 2026-09-12
 

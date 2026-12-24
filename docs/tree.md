@@ -1,6 +1,6 @@
 # worldbank-mcp-server - Directory Structure
 
-Generated on: 2026-11-19 14:24:48
+Generated on: 2026-12-24 05:36:48
 
 ```text
 worldbank-mcp-server/
@@ -30,6 +30,7 @@ worldbank-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
@@ -161,6 +162,7 @@ worldbank-mcp-server/
 │   │       │   ├── worldbank-get-data.tool.ts
 │   │       │   ├── worldbank-get-indicator.tool.ts
 │   │       │   ├── worldbank-get-poverty.tool.ts
+│   │       │   ├── worldbank-get-project-documents.tool.ts
 │   │       │   ├── worldbank-list-countries.tool.ts
 │   │       │   ├── worldbank-list-sources.tool.ts
 │   │       │   ├── worldbank-list-topics.tool.ts
@@ -170,6 +172,9 @@ worldbank-mcp-server/
 │   │       ├── page-size-reduced-notice.ts
 │   │       └── per-page.ts
 │   ├── services/
+│   │   ├── documents/
+│   │   │   ├── documents-service.ts
+│   │   │   └── types.ts
 │   │   ├── pip/
 │   │   │   ├── pip-service.ts
 │   │   │   └── types.ts
@@ -179,6 +184,7 @@ worldbank-mcp-server/
 │   │   │   ├── projects-service.ts
 │   │   │   └── types.ts
 │   │   ├── worldbank/
+│   │   │   ├── country-aliases.ts
 │   │   │   ├── identifiers.ts
 │   │   │   ├── latest-values.ts
 │   │   │   ├── periods.ts
@@ -206,6 +212,8 @@ worldbank-mcp-server/
 │   ├── scripts/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
+│   │   ├── documents/
+│   │   │   └── documents-service.test.ts
 │   │   ├── pip/
 │   │   │   ├── fixtures/
 │   │   │   │   ├── bra.json
@@ -214,6 +222,7 @@ worldbank-mcp-server/
 │   │   │   └── pip-service.test.ts
 │   │   ├── projects/
 │   │   │   ├── fixtures/
+│   │   │   │   ├── ratings-and-costs.json
 │   │   │   │   ├── social-union.json
 │   │   │   │   └── theme-lists.json
 │   │   │   ├── projects-service-http.test.ts
@@ -237,11 +246,13 @@ worldbank-mcp-server/
 │   │   ├── worldbank-get-data-countries.test.ts
 │   │   ├── worldbank-get-data-frequency.test.ts
 │   │   ├── worldbank-get-data-latest.test.ts
+│   │   ├── worldbank-get-data-multi-indicator.test.ts
 │   │   ├── worldbank-get-data-page-cap.test.ts
 │   │   ├── worldbank-get-data.tool.test.ts
 │   │   ├── worldbank-get-indicator.tool.test.ts
 │   │   ├── worldbank-get-poverty-routing.test.ts
 │   │   ├── worldbank-get-poverty.tool.test.ts
+│   │   ├── worldbank-get-project-documents.tool.test.ts
 │   │   ├── worldbank-list-countries-page-cap.test.ts
 │   │   ├── worldbank-list-countries.tool.test.ts
 │   │   ├── worldbank-list-sources.tool.test.ts
@@ -274,6 +285,7 @@ worldbank-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
