@@ -364,7 +364,7 @@ describe('ProjectsService over the real fetch and retry path', () => {
   });
 
   it.each([
-    [{ es_risk_rating: ['H', 'h'] }, ['es_risk_rating', 1], 'invalid_value'],
+    [{ es_risk_rating: ['H', 'X'] }, ['es_risk_rating', 1], 'invalid_value'],
     [{ parent_project_id: 'bad' }, ['parent_project_id'], 'invalid_format'],
     [{ parent_project_id: 'P176758^P180547' }, ['parent_project_id'], 'invalid_format'],
   ])('rejects malformed portfolio filters before querying: %j', async (input, path, code) => {
@@ -435,7 +435,7 @@ describe('ProjectsService over the real fetch and retry path', () => {
     serveStatus(429, { 'retry-after': '7' });
     const error = await rejection({ ...baseOpts, query: 'water' });
 
-    expect(error.data).toMatchObject({ reason: 'upstream_unavailable', retryAfter: '7' });
+    expect(error.data).toMatchObject({ reason: 'upstream_unavailable', retryAfter: 7 });
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 

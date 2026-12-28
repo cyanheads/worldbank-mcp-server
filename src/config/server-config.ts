@@ -21,7 +21,7 @@ const ServerConfigSchema = z.object({
     .describe('World Bank Projects API base URL.'),
   documentsBaseUrl: z
     .string()
-    .default('https://search.worldbank.org/api/v2')
+    .default('https://search.worldbank.org/api/v3')
     .describe('World Bank Documents & Reports (WDS) API base URL.'),
   defaultPerPage: z.coerce
     .number()

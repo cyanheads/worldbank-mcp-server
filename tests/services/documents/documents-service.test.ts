@@ -24,88 +24,281 @@ import {
 } from '@/services/documents/documents-service.js';
 import { answerAfter, held } from '../../helpers/held-fetch.js';
 
-const CONFIG = {
-  apiBaseUrl: 'https://api.worldbank.org/v2',
-  pipBaseUrl: 'https://api.worldbank.org/pip/v1',
-  projectsBaseUrl: 'https://search.worldbank.org/api/v3',
-  documentsBaseUrl: 'https://search.worldbank.org/api/v2',
-  defaultPerPage: 50,
-  clampLimits: true,
-  catalogCacheTtlMs: 60_000,
-};
+let documentsBaseUrlOverride: string | undefined;
 
-vi.mock('@/config/server-config.js', () => ({
-  getServerConfig: vi.fn(() => CONFIG),
-}));
+vi.mock('@/config/server-config.js', async (importOriginal) => {
+  const saved = process.env.WORLDBANK_DOCUMENTS_BASE_URL;
+  delete process.env.WORLDBANK_DOCUMENTS_BASE_URL;
+  const actual = await importOriginal<typeof import('@/config/server-config.js')>();
+  const defaults = actual.getServerConfig();
+  if (saved !== undefined) process.env.WORLDBANK_DOCUMENTS_BASE_URL = saved;
+  return {
+    ...actual,
+    getServerConfig: vi.fn(() => ({
+      ...defaults,
+      catalogCacheTtlMs: 60_000,
+      ...(documentsBaseUrlOverride !== undefined && {
+        documentsBaseUrl: documentsBaseUrlOverride,
+      }),
+    })),
+  };
+});
 
-// ─── Captured live WDS JSON fixtures ─────────────────────────────────────────
+// ─── Captured live WDS v3 JSON fixtures ──────────────────────────────────────
 
-/** Live capture: `proid=P146330&docty_exact=Project Paper` (`p146330_pp_fl.json`). */
+/** Live v3 capture: `proid=P146330&docty_exact=Project Paper` (5 rows, newest 2026-06-24). */
 const CAPTURE_P146330_PROJECT_PAPERS = {
-  rows: 10,
+  rows: 20,
   os: 0,
   page: 1,
-  total: 3,
+  total: 5,
   documents: {
+    D40111842: {
+      id: '40111842',
+      docty: 'Project Paper',
+      repnb: 'RES01914',
+      docdt: '2026-06-24T04:00:00Z',
+      display_title:
+        'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099062426093036445/pdf/P146330-469b193b-ed57-4e02-91c5-481537b8efa1.pdf',
+      projectid: 'P146330',
+      guid: '099062426093036445',
+      url: 'http://documents.worldbank.org/curated/en/099062426093036445',
+    },
+    D40025009: {
+      id: '40025009',
+      docty: 'Project Paper',
+      repnb: 'RES01107',
+      docdt: '2025-06-25T04:00:00Z',
+      display_title:
+        'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099062525112030059/pdf/P146330-f93183d2-fd1a-4690-b9ba-6e3c6a46fd52.pdf',
+      projectid: 'P146330',
+      guid: '099062525112030059',
+      url: 'http://documents.worldbank.org/curated/en/099062525112030059',
+    },
     D34457609: {
       id: '34457609',
-      docna: {
-        '0': {
-          docna:
-            'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
-        },
-      },
       docty: 'Project Paper',
-      entityids: { entityid: '34457609' },
       repnb: 'RES00735',
-      docdt: '2025-02-18T00:00:00Z',
+      docdt: '2025-02-18T05:00:00Z',
       display_title:
-        'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
+        'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099021825165528011/pdf/P146330-19750355-9399-44b3-8983-f4e37d0adbb0.pdf',
       projectid: 'P146330',
       guid: '099021825165528011',
-      url: 'http://documents.worldbank.org/curated/en/099021825165528011/P14633011975030b3189831f4e37d0adbb0',
+      url: 'http://documents.worldbank.org/curated/en/099021825165528011',
     },
     D34431023: {
       id: '34431023',
-      docna: {
-        '0': {
-          docna:
-            'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
-        },
-      },
       docty: 'Project Paper',
-      entityids: { entityid: '34431023' },
       repnb: 'RES00503',
-      docdt: '2024-12-02T00:00:00Z',
+      docdt: '2024-12-02T05:00:00Z',
       display_title:
-        'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
+        'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099120224072031864/pdf/P146330-da431f5b-a512-4c51-a37a-69d96d232866.pdf',
       projectid: 'P146330',
       guid: '099120224072031864',
-      url: 'http://documents.worldbank.org/curated/en/099120224072031864/P1463301da431f0511a37a169d96d232866',
+      url: 'http://documents.worldbank.org/curated/en/099120224072031864',
     },
     D33871851: {
       id: '33871851',
-      docna: {
-        '0': {
-          docna:
-            'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
-        },
-      },
       docty: 'Project Paper',
-      entityids: { entityid: '33871851' },
       repnb: 'RES36160',
-      docdt: '2022-07-22T00:00:00Z',
+      docdt: '2022-07-22T04:00:00Z',
       display_title:
-        'Disclosable Restructuring Paper -\n            NG-Electricity Transmission Project - P146330',
+        'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099940007222236468/pdf/P1463300760f6d01f096120dd391dcc9c9e.pdf',
       projectid: 'P146330',
       guid: '099940007222236468',
-      url: 'http://documents.worldbank.org/curated/en/099940007222236468/P1463300760f6d01f096120dd391dcc9c9e',
+      url: 'http://documents.worldbank.org/curated/en/099940007222236468',
     },
     facets: {},
   },
 };
 
-/** Live capture: `proid=P999999` (`proid_unknown.json`). */
+/**
+ * Live v3 capture: `proid=P181737` (12 rows, newest 2026-11-20, oldest 2025-05-19).
+ * Covers real v3 quirks: trailing `\n` / trailing space in `display_title`, omitted
+ * `repnb` (`D40084791`), multi-project comma-separated `projectid` (`D40134695`),
+ * slugless `http://` URLs, `T04:00:00Z` / `T05:00:00Z` timestamps, and unrequested
+ * `pdfurl` / `guid` / `abstracts` fields.
+ */
+const CAPTURE_P181737 = {
+  rows: 20,
+  os: 0,
+  page: 1,
+  total: 12,
+  documents: {
+    D40140198: {
+      id: '40140198',
+      docty: 'Implementation Status and Results Report',
+      repnb: 'ISR09222',
+      docdt: '2026-11-20T05:00:00Z',
+      display_title:
+        'Disclosable Version of the ISR - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - P181737 - Sequence No : 2',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099112026180011595/pdf/P181737-994bcc12-bc6b-4dc8-83b9-8a6bbf0d627c.pdf',
+      projectid: 'P181737',
+      guid: '099112026180011595',
+      url: 'http://documents.worldbank.org/curated/en/099112026180011595',
+    },
+    D40097595: {
+      id: '40097595',
+      docty: 'Implementation Status and Results Report',
+      repnb: 'ISR07272',
+      docdt: '2026-04-15T04:00:00Z',
+      display_title:
+        'Disclosable Version of the ISR - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - P181737 - Sequence No : 1',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099041526112558811/pdf/P181737-8380707e-07ae-436f-afba-d53d20dbec01.pdf',
+      projectid: 'P181737',
+      guid: '099041526112558811',
+      url: 'http://documents.worldbank.org/curated/en/099041526112558811',
+    },
+    D40084791: {
+      id: '40084791',
+      docty: 'Climate Co-Benefits Assessment',
+      docdt: '2026-02-05T05:00:00Z',
+      display_title: 'Climate Finance Assessment (P181737)',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099020526225226318/pdf/P181737-2f4cee85-0fd9-4992-8ddb-00402fa6144c.pdf',
+      projectid: 'P181737',
+      guid: '099020526225226318',
+      url: 'http://documents.worldbank.org/curated/en/099020526225226318',
+    },
+    D40084739: {
+      id: '40084739',
+      docty: 'Board Summary',
+      repnb: '207413',
+      docdt: '2026-02-05T05:00:00Z',
+      display_title:
+        'Executive Directors Meeting - December 18, 2025 - Mexico - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport Project - Chair Summary - Corrigendum',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099020526170025900/pdf/BOSIB-b09449ed-1f16-4165-a965-e8804d506d41.pdf',
+      projectid: 'P181737',
+      guid: '099020526170025900',
+      url: 'http://documents.worldbank.org/curated/en/099020526170025900',
+    },
+    D40077733: {
+      id: '40077733',
+      docty: 'Board Summary',
+      repnb: '207413',
+      docdt: '2025-12-18T05:00:00Z',
+      display_title:
+        'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Chair Summary\n',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099121925122039026/pdf/BOSIB-fecfae26-74cd-42cd-a7b7-ac05ae8455c7.pdf',
+      projectid: 'P181737',
+      guid: '099121925122039026',
+      url: 'http://documents.worldbank.org/curated/en/099121925122039026',
+    },
+    D40134695: {
+      id: '40134695',
+      docty: 'Minutes',
+      repnb: '216271',
+      docdt: '2025-12-18T05:00:00Z',
+      abstracts: { 'cdata!': 'The meetings recorded approvals by the Executive Directors.' },
+      display_title:
+        'Minutes of a Meeting of the Executive Directors of IBRD held on December 18, 2025',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099102126152521995/pdf/BOSIB-1236473e-c3e3-4d21-b756-264bc998d3a5.pdf',
+      projectid: 'P508348,P181737',
+      guid: '099102126152521995',
+      url: 'http://documents.worldbank.org/curated/en/099102126152521995',
+    },
+    D40071520: {
+      id: '40071520',
+      docty: 'Project Appraisal Document',
+      repnb: 'PADHI01249',
+      docdt: '2025-11-20T05:00:00Z',
+      abstracts: {
+        'cdata!': 'The development objective of the Credit Enhancement Platform project.',
+      },
+      display_title:
+        'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099112625151034037/pdf/BOSIB-1495422b-75a5-4571-9ff5-9f73997ac3c8.pdf',
+      projectid: 'P181737',
+      guid: '099112625151034037',
+      url: 'http://documents.worldbank.org/curated/en/099112625151034037',
+    },
+    D40069744: {
+      id: '40069744',
+      docty: 'Environmental and Social Management Plan',
+      repnb: '206736',
+      docdt: '2025-11-19T05:00:00Z',
+      display_title:
+        'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Summary of Financial Intermediaries Environmental and Social Management System (ESMS) ',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099659511192529976/pdf/IDU-a4b29bd7-f82b-4f7f-a5f6-cfce0ee32da8.pdf',
+      projectid: 'P181737',
+      guid: '099659511192529976',
+      url: 'http://documents.worldbank.org/curated/en/099659511192529976',
+    },
+    D40067133: {
+      id: '40067133',
+      docty: 'Environmental and Social Review Summary',
+      repnb: '206504',
+      docdt: '2025-11-07T05:00:00Z',
+      abstracts: { 'cdata!': 'At the outset, the PMC will support a pipeline of sub-projects.' },
+      display_title:
+        'Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - Environmental and Social Review Summary - Appraisal Stage\n',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099942511072536866/pdf/IDU-5ca485a6-3b1e-412c-b836-5445e08ecef5.pdf',
+      projectid: 'P181737',
+      guid: '099942511072536866',
+      url: 'http://documents.worldbank.org/curated/en/099942511072536866',
+    },
+    D40066237: {
+      id: '40066237',
+      docty: 'Project Information Document',
+      repnb: 'PIDIA01470',
+      docdt: '2025-11-03T05:00:00Z',
+      display_title:
+        'Project Information Document (PID) - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - P181737',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099110325104517217/pdf/P181737-2e9b4812-d94c-470a-b92c-6f686a3bf19b.pdf',
+      projectid: 'P181737',
+      guid: '099110325104517217',
+      url: 'http://documents.worldbank.org/curated/en/099110325104517217',
+    },
+    D40015212: {
+      id: '40015212',
+      docty: 'Project Information Document',
+      repnb: 'PIDDC01246',
+      docdt: '2025-05-22T04:00:00Z',
+      display_title:
+        'Concept Project Information Document (PID) - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - P181737',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099052225192546378/pdf/P181737-f5f0f149-c080-46da-b2fd-969cfbe37da9.pdf',
+      projectid: 'P181737',
+      guid: '099052225192546378',
+      url: 'http://documents.worldbank.org/curated/en/099052225192546378',
+    },
+    D40014501: {
+      id: '40014501',
+      docty: 'Environmental and Social Review Summary',
+      repnb: '201519',
+      docdt: '2025-05-19T04:00:00Z',
+      display_title:
+        'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Concept Environmental and Social Review Summary\n',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099521105202590996/pdf/IDU-ee0c5f0c-7259-459c-865a-63dc55769485.pdf',
+      projectid: 'P181737',
+      guid: '099521105202590996',
+      url: 'http://documents.worldbank.org/curated/en/099521105202590996',
+    },
+    facets: {},
+  },
+};
+
+/** Live v3 capture: `proid=P999999`. */
 const CAPTURE_UNKNOWN_PROJECT = {
   rows: 5,
   os: 0,
@@ -114,12 +307,25 @@ const CAPTURE_UNKNOWN_PROJECT = {
   documents: { facets: {} },
 };
 
-/** Live capture: `rows=2&os=0` (`page_0_2.json`). */
+/** Live v3 capture: `rows=2&os=0` on `P146330` `Project Paper`. */
 const CAPTURE_PAGE_1 = {
   rows: 2,
   os: 0,
   page: 1,
-  total: 3,
+  total: 5,
+  documents: {
+    D40111842: CAPTURE_P146330_PROJECT_PAPERS.documents.D40111842,
+    D40025009: CAPTURE_P146330_PROJECT_PAPERS.documents.D40025009,
+    facets: {},
+  },
+};
+
+/** Live v3 capture: `rows=2&os=2` on `P146330` `Project Paper`. */
+const CAPTURE_PAGE_2 = {
+  rows: 2,
+  os: 2,
+  page: 2,
+  total: 5,
   documents: {
     D34457609: CAPTURE_P146330_PROJECT_PAPERS.documents.D34457609,
     D34431023: CAPTURE_P146330_PROJECT_PAPERS.documents.D34431023,
@@ -127,56 +333,46 @@ const CAPTURE_PAGE_1 = {
   },
 };
 
-/** Live capture: `rows=2&os=2` (`page_2_2.json`). */
-const CAPTURE_PAGE_2 = {
+/** Live v3 capture: `rows=2&os=10` (page 6) — past end of 5-row result. */
+const CAPTURE_PAGE_6_PAST_END = {
   rows: 2,
-  os: 2,
-  page: 2,
-  total: 3,
-  documents: {
-    D33871851: CAPTURE_P146330_PROJECT_PAPERS.documents.D33871851,
-    facets: {},
-  },
-};
-
-/** Live capture: `rows=2&os=4` (`page_4_2.json`) — past end. */
-const CAPTURE_PAGE_3_PAST_END = {
-  rows: 2,
-  os: 4,
-  page: 3,
-  total: 3,
+  os: 10,
+  page: 6,
+  total: 5,
   documents: { facets: {} },
 };
 
-/** Live capture excerpt: `docty_exact=Project Paper^Procurement Plan` (`docty_two.json`). */
+/** Live v3 capture excerpt: `docty_exact=Project Paper^Procurement Plan`. */
 const CAPTURE_TWO_TYPES = {
-  rows: 20,
+  rows: 10,
   os: 0,
   page: 1,
-  total: 67,
+  total: 76,
   documents: {
-    D34461733: {
-      id: '34461733',
+    D40111842: CAPTURE_P146330_PROJECT_PAPERS.documents.D40111842,
+    D40100265: {
+      id: '40100265',
       docty: 'Procurement Plan',
-      repnb: 'STEP109848',
-      docdt: '2025-03-03T00:00:00Z',
+      docdt: '2026-04-29T04:00:00Z',
       display_title:
-        'Nigeria - WESTERN AND CENTRAL\n            AFRICA- P146330- NG-Electricity Transmission Project -\n            Procurement Plan',
+        'Nigeria - WESTERN AND CENTRAL AFRICA- P146330- NG-Electricity Transmission Project - Procurement Plan',
+      pdfurl:
+        'https://documents.worldbank.org/curated/en/099042926154011466/pdf/P146330-a90195ee-e81a-4c10-8e73-35882ea66ce2.pdf',
       projectid: 'P146330',
-      url: 'http://documents.worldbank.org/curated/en/099030325053090273/P1463301228cd204f1b811167ac176f590c',
+      guid: '099042926154011466',
+      url: 'http://documents.worldbank.org/curated/en/099042926154011466',
     },
-    D34457609: CAPTURE_P146330_PROJECT_PAPERS.documents.D34457609,
     facets: {},
   },
 };
 
-/** Live capture: `os=100001` HTTP 400 body (`os_100001.json`) exposing Azure Search internals. */
+/** Live v3 capture: `os=100001` HTTP 400 body exposing Azure Search `wds-dl-index` internals. */
 const CAPTURE_OS_400_BODY = JSON.stringify({
   Debug: true,
   error:
-    '400 - {"error":{"code":"InvalidRequestParameter","message":"Value must be between 0 and 100000.\\r\\nParameter name: $skip"}}',
+    '400 - {"error":{"code":"InvalidRequestParameter","message":"Value must be between 0 and 100000.\\r\\nParameter name: $skip","details":[{"code":"ParameterValueOutOfRange","message":"Value must be between 0 and 100000."}]}}',
   RequestUrl:
-    'https://itsdt-externalsearchapi-prod.search.windows.net/indexes/wds/docs/search?api-version=2020-06-30-Preview',
+    'https://itsdt-externalsearchapi-prod.search.windows.net/indexes/wds-dl-index/docs/search?api-version=2020-06-30-Preview',
 });
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -219,7 +415,7 @@ async function runToRejection(
 
 describe('DocumentsService', () => {
   beforeEach(() => {
-    CONFIG.documentsBaseUrl = 'https://search.worldbank.org/api/v2';
+    documentsBaseUrlOverride = undefined;
     fetchMock.mockReset();
     fetchMock.mockRejectedValue(new Error('unmocked fetch'));
     vi.stubGlobal('fetch', fetchMock);
@@ -231,9 +427,9 @@ describe('DocumentsService', () => {
     vi.restoreAllMocks();
   });
 
-  // ─── Normalization & captured payloads ─────────────────────────────────────
+  // ─── Normalization & captured v3 payloads ──────────────────────────────────
 
-  it('normalizes the live P146330 Project Paper capture newest-first and skips facets', async () => {
+  it('normalizes the live v3 P146330 Project Paper capture newest-first on /api/v3/wds and skips facets', async () => {
     fetchMock.mockResolvedValueOnce(Response.json(CAPTURE_P146330_PROJECT_PAPERS));
     const service = new DocumentsService({} as never, createInMemoryStorage());
 
@@ -242,36 +438,52 @@ describe('DocumentsService', () => {
         projectIds: [' p146330 ', 'P146330'],
         documentTypes: ['Project Paper'],
         page: 1,
-        perPage: 10,
+        perPage: 20,
       },
       createMockContext(),
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const url = requestedUrl();
-    expect(url.origin + url.pathname).toBe('https://search.worldbank.org/api/v2/wds');
+    expect(url.origin + url.pathname).toBe('https://search.worldbank.org/api/v3/wds');
     expect(url.searchParams.get('format')).toBe('json');
     expect(url.searchParams.get('proid')).toBe('P146330');
     expect(url.searchParams.get('docty_exact')).toBe('Project Paper');
     expect(url.searchParams.get('srt')).toBe('docdt');
     expect(url.searchParams.get('order')).toBe('desc');
     expect(url.searchParams.get('fl')).toBe('id,projectid,docdt,docty,repnb,display_title,url');
-    expect(url.searchParams.get('rows')).toBe('10');
+    expect(url.searchParams.get('rows')).toBe('20');
     expect(url.searchParams.get('os')).toBe('0');
 
     expect(result).toEqual({
-      total: 3,
+      total: 5,
       page: 1,
       pages: 1,
-      perPage: 10,
+      perPage: 20,
       documents: [
+        {
+          projectIds: ['P146330'],
+          date: '2026-06-24',
+          type: 'Project Paper',
+          reportNumber: 'RES01914',
+          title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+          url: 'https://documents.worldbank.org/curated/en/099062426093036445',
+        },
+        {
+          projectIds: ['P146330'],
+          date: '2025-06-25',
+          type: 'Project Paper',
+          reportNumber: 'RES01107',
+          title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+          url: 'https://documents.worldbank.org/curated/en/099062525112030059',
+        },
         {
           projectIds: ['P146330'],
           date: '2025-02-18',
           type: 'Project Paper',
           reportNumber: 'RES00735',
           title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
-          url: 'https://documents.worldbank.org/curated/en/099021825165528011/P14633011975030b3189831f4e37d0adbb0',
+          url: 'https://documents.worldbank.org/curated/en/099021825165528011',
         },
         {
           projectIds: ['P146330'],
@@ -279,7 +491,7 @@ describe('DocumentsService', () => {
           type: 'Project Paper',
           reportNumber: 'RES00503',
           title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
-          url: 'https://documents.worldbank.org/curated/en/099120224072031864/P1463301da431f0511a37a169d96d232866',
+          url: 'https://documents.worldbank.org/curated/en/099120224072031864',
         },
         {
           projectIds: ['P146330'],
@@ -287,9 +499,71 @@ describe('DocumentsService', () => {
           type: 'Project Paper',
           reportNumber: 'RES36160',
           title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
-          url: 'https://documents.worldbank.org/curated/en/099940007222236468/P1463300760f6d01f096120dd391dcc9c9e',
+          url: 'https://documents.worldbank.org/curated/en/099940007222236468',
         },
       ],
+    });
+  });
+
+  it('normalizes the live v3 P181737 12-row capture (trailing newlines, multi-project IDs, omitted repnb, slugless URLs, T04/T05 dates)', async () => {
+    fetchMock.mockResolvedValueOnce(Response.json(CAPTURE_P181737));
+    const service = new DocumentsService({} as never, createInMemoryStorage());
+
+    const result = await service.getProjectDocuments(
+      { projectIds: ['P181737'], page: 1, perPage: 20 },
+      createMockContext(),
+    );
+
+    expect(requestedUrl().origin + requestedUrl().pathname).toBe(
+      'https://search.worldbank.org/api/v3/wds',
+    );
+    expect(result.total).toBe(12);
+    expect(result.documents).toHaveLength(12);
+    expect(result.documents[0]).toEqual({
+      projectIds: ['P181737'],
+      date: '2026-11-20',
+      type: 'Implementation Status and Results Report',
+      reportNumber: 'ISR09222',
+      title:
+        'Disclosable Version of the ISR - Mexico Credit Enhancement Platform for Sustainable and Resilient Transport - P181737 - Sequence No : 2',
+      url: 'https://documents.worldbank.org/curated/en/099112026180011595',
+    });
+    // T04:00:00Z timestamp extracts calendar date accurately
+    expect(result.documents[1]?.date).toBe('2026-04-15');
+    // Omitted repnb reads as null
+    expect(result.documents[2]).toEqual({
+      projectIds: ['P181737'],
+      date: '2026-02-05',
+      type: 'Climate Co-Benefits Assessment',
+      reportNumber: null,
+      title: 'Climate Finance Assessment (P181737)',
+      url: 'https://documents.worldbank.org/curated/en/099020526225226318',
+    });
+    // Trailing \n collapsed cleanly
+    expect(result.documents[4]?.title).toBe(
+      'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Chair Summary',
+    );
+    // Multi-project comma-separated projectid split cleanly; extra abstracts/pdfurl/guid ignored
+    expect(result.documents[5]).toEqual({
+      projectIds: ['P508348', 'P181737'],
+      date: '2025-12-18',
+      type: 'Minutes',
+      reportNumber: '216271',
+      title: 'Minutes of a Meeting of the Executive Directors of IBRD held on December 18, 2025',
+      url: 'https://documents.worldbank.org/curated/en/099102126152521995',
+    });
+    // Trailing space trimmed and oldest T04:00:00Z row normalized without trailing \n
+    expect(result.documents[7]?.title).toBe(
+      'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Summary of Financial Intermediaries Environmental and Social Management System (ESMS)',
+    );
+    expect(result.documents[11]).toEqual({
+      projectIds: ['P181737'],
+      date: '2025-05-19',
+      type: 'Environmental and Social Review Summary',
+      reportNumber: '201519',
+      title:
+        'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Concept Environmental and Social Review Summary',
+      url: 'https://documents.worldbank.org/curated/en/099521105202590996',
     });
   });
 
@@ -312,11 +586,11 @@ describe('DocumentsService', () => {
     });
   });
 
-  it('pages across captured slices (page 1, page 2, and past-end page 3 without facets)', async () => {
+  it('pages across captured v3 slices (page 1, page 2, and past-end page 6 without facets)', async () => {
     fetchMock
       .mockResolvedValueOnce(Response.json(CAPTURE_PAGE_1))
       .mockResolvedValueOnce(Response.json(CAPTURE_PAGE_2))
-      .mockResolvedValueOnce(Response.json(CAPTURE_PAGE_3_PAST_END));
+      .mockResolvedValueOnce(Response.json(CAPTURE_PAGE_6_PAST_END));
     const service = new DocumentsService({} as never, createInMemoryStorage());
 
     const page1 = await service.getProjectDocuments(
@@ -327,21 +601,21 @@ describe('DocumentsService', () => {
       { projectIds: ['P146330'], documentTypes: ['Project Paper'], page: 2, perPage: 2 },
       createMockContext(),
     );
-    const page3 = await service.getProjectDocuments(
-      { projectIds: ['P146330'], documentTypes: ['Project Paper'], page: 3, perPage: 2 },
+    const page6 = await service.getProjectDocuments(
+      { projectIds: ['P146330'], documentTypes: ['Project Paper'], page: 6, perPage: 2 },
       createMockContext(),
     );
 
     expect(requestedUrl(0).searchParams.get('os')).toBe('0');
     expect(requestedUrl(1).searchParams.get('os')).toBe('2');
-    expect(requestedUrl(2).searchParams.get('os')).toBe('4');
+    expect(requestedUrl(2).searchParams.get('os')).toBe('10');
 
-    expect(page1.documents.map((d) => d.reportNumber)).toEqual(['RES00735', 'RES00503']);
-    expect(page1).toMatchObject({ total: 3, page: 1, pages: 2, perPage: 2 });
-    expect(page2.documents.map((d) => d.reportNumber)).toEqual(['RES36160']);
-    expect(page2).toMatchObject({ total: 3, page: 2, pages: 2, perPage: 2 });
-    expect(page3.documents).toEqual([]);
-    expect(page3).toMatchObject({ total: 3, page: 3, pages: 2, perPage: 2 });
+    expect(page1.documents.map((d) => d.reportNumber)).toEqual(['RES01914', 'RES01107']);
+    expect(page1).toMatchObject({ total: 5, page: 1, pages: 3, perPage: 2 });
+    expect(page2.documents.map((d) => d.reportNumber)).toEqual(['RES00735', 'RES00503']);
+    expect(page2).toMatchObject({ total: 5, page: 2, pages: 3, perPage: 2 });
+    expect(page6.documents).toEqual([]);
+    expect(page6).toMatchObject({ total: 5, page: 6, pages: 3, perPage: 2 });
   });
 
   it('joins multiple project_ids and document_types with ^ in first-seen order', async () => {
@@ -353,7 +627,7 @@ describe('DocumentsService', () => {
         projectIds: ['p146330', ' P161885 ', 'P146330'],
         documentTypes: ['Project Paper', ' Procurement Plan ', 'Project Paper'],
         page: 1,
-        perPage: 20,
+        perPage: 10,
       },
       createMockContext(),
     );
@@ -361,9 +635,10 @@ describe('DocumentsService', () => {
     const params = requestedUrl().searchParams;
     expect(params.get('proid')).toBe('P146330^P161885');
     expect(params.get('docty_exact')).toBe('Project Paper^Procurement Plan');
-    expect(result.total).toBe(67);
-    expect(result.documents.map((d) => d.type)).toEqual(['Procurement Plan', 'Project Paper']);
-    expect(result.documents[0]?.title).toBe(
+    expect(result.total).toBe(76);
+    expect(result.documents.map((d) => d.type)).toEqual(['Project Paper', 'Procurement Plan']);
+    expect(result.documents[1]?.reportNumber).toBeNull();
+    expect(result.documents[1]?.title).toBe(
       'Nigeria - WESTERN AND CENTRAL AFRICA- P146330- NG-Electricity Transmission Project - Procurement Plan',
     );
   });
@@ -446,8 +721,19 @@ describe('DocumentsService', () => {
     ]);
   });
 
-  it('strips a trailing slash on a custom WORLDBANK_DOCUMENTS_BASE_URL', async () => {
-    CONFIG.documentsBaseUrl = 'https://proxy.example.test/api/v2/';
+  it.each([
+    [
+      'custom host with trailing slash',
+      'https://proxy.example.test/api/v3/',
+      'https://proxy.example.test/api/v3/wds',
+    ],
+    [
+      'explicit legacy v2 endpoint',
+      'https://search.worldbank.org/api/v2',
+      'https://search.worldbank.org/api/v2/wds',
+    ],
+  ])('honors WORLDBANK_DOCUMENTS_BASE_URL override (%s)', async (_label, baseUrl, expectedPath) => {
+    documentsBaseUrlOverride = baseUrl;
     fetchMock.mockResolvedValueOnce(Response.json(CAPTURE_UNKNOWN_PROJECT));
     const service = new DocumentsService({} as never, createInMemoryStorage());
 
@@ -455,9 +741,7 @@ describe('DocumentsService', () => {
       { projectIds: ['P146330'], page: 1, perPage: 5 },
       createMockContext(),
     );
-    expect(requestedUrl().origin + requestedUrl().pathname).toBe(
-      'https://proxy.example.test/api/v2/wds',
-    );
+    expect(requestedUrl().origin + requestedUrl().pathname).toBe(expectedPath);
   });
 
   // ─── Input validation & paging boundaries ──────────────────────────────────
@@ -593,7 +877,7 @@ describe('DocumentsService', () => {
         operation: 'World Bank Documents & Reports API request',
       });
       expect(error.data).not.toHaveProperty('recovery');
-      expect(error.message).not.toMatch(/search\.windows\.net|\$skip/);
+      expect(error.message).not.toMatch(/search\.windows\.net|wds-dl-index|\$skip/);
       expect(fetchMock).toHaveBeenCalledTimes(4);
     },
   );
@@ -614,7 +898,7 @@ describe('DocumentsService', () => {
       reason: 'upstream_unavailable',
       status: 429,
       retryable: true,
-      retryAfter: '5',
+      retryAfter: 5,
     });
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
@@ -640,7 +924,7 @@ describe('DocumentsService', () => {
           hint: 'Check project_ids and document_types values, or verify the World Bank Documents & Reports API endpoint.',
         },
       });
-      expect(error.message).not.toMatch(/search\.windows\.net|\$skip/);
+      expect(error.message).not.toMatch(/search\.windows\.net|wds-dl-index|\$skip/);
       expect(fetchMock).toHaveBeenCalledTimes(1);
     },
   );

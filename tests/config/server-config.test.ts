@@ -53,17 +53,20 @@ describe('page size clamp configuration', () => {
 
 describe('documents base URL configuration', () => {
   it.each([undefined, '', `\${WORLDBANK_DOCUMENTS_BASE_URL}`])(
-    'defaults to the WDS v2 endpoint when %s',
+    'defaults to the WDS v3 endpoint when %s',
     async (value) => {
       vi.stubEnv('WORLDBANK_DOCUMENTS_BASE_URL', value);
       const { getServerConfig } = await import('../../src/config/server-config.js');
-      expect(getServerConfig().documentsBaseUrl).toBe('https://search.worldbank.org/api/v2');
+      expect(getServerConfig().documentsBaseUrl).toBe('https://search.worldbank.org/api/v3');
     },
   );
 
-  it('uses an explicit WORLDBANK_DOCUMENTS_BASE_URL override', async () => {
-    vi.stubEnv('WORLDBANK_DOCUMENTS_BASE_URL', 'https://proxy.example.test/api/v2');
+  it.each([
+    ['a custom host', 'https://proxy.example.test/api/v3'],
+    ['the legacy v2 endpoint', 'https://search.worldbank.org/api/v2'],
+  ])('uses an explicit WORLDBANK_DOCUMENTS_BASE_URL override (%s)', async (_label, url) => {
+    vi.stubEnv('WORLDBANK_DOCUMENTS_BASE_URL', url);
     const { getServerConfig } = await import('../../src/config/server-config.js');
-    expect(getServerConfig().documentsBaseUrl).toBe('https://proxy.example.test/api/v2');
+    expect(getServerConfig().documentsBaseUrl).toBe(url);
   });
 });

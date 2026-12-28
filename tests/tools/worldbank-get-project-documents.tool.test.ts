@@ -25,7 +25,7 @@ vi.mock('@/config/server-config.js', () => ({
     apiBaseUrl: 'https://api.worldbank.org/v2',
     pipBaseUrl: 'https://api.worldbank.org/pip/v1',
     projectsBaseUrl: 'https://search.worldbank.org/api/v3',
-    documentsBaseUrl: 'https://search.worldbank.org/api/v2',
+    documentsBaseUrl: 'https://search.worldbank.org/api/v3',
     defaultPerPage: 50,
     clampLimits: true,
     catalogCacheTtlMs: 60_000,
@@ -199,6 +199,28 @@ describe('worldbankGetProjectDocuments', () => {
       '- **projectIds:** none | **date:** null | **type:** null | **reportNumber:** null',
     );
     expect(text).toContain('- **url:** null');
+  });
+
+  it('renders slugless v3 https:// document URLs cleanly on both surfaces', async () => {
+    const v3Doc: ProjectDocument = {
+      projectIds: ['P146330'],
+      date: '2026-06-24',
+      type: 'Project Paper',
+      reportNumber: 'RES01914',
+      title: 'Disclosable Restructuring Paper - NG-Electricity Transmission Project - P146330',
+      url: 'https://documents.worldbank.org/curated/en/099062426093036445',
+    };
+    await stubService({ documents: [v3Doc], total: 1 });
+    const result = await runToolContract(worldbankGetProjectDocuments, {
+      project_ids: ['P146330'],
+      document_types: ['Project Paper'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ documents: [v3Doc], totalCount: 1 });
+    expect(textOf(result)).toContain(
+      '- **url:** [https://documents.worldbank.org/curated/en/099062426093036445](<https://documents.worldbank.org/curated/en/099062426093036445>)',
+    );
   });
 
   // ─── Notices: empty, past-end, clamped ─────────────────────────────────────

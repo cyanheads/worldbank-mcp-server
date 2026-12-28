@@ -54,7 +54,7 @@
           "description": "World Bank Documents & Reports (WDS) API base URL override.",
           "format": "string",
           "isRequired": false,
-          "default": "https://search.worldbank.org/api/v2"
+          "default": "https://search.worldbank.org/api/v3"
         },
         {
           "name": "WORLDBANK_DEFAULT_PER_PAGE",
@@ -156,7 +156,7 @@
           "description": "World Bank Documents & Reports (WDS) API base URL override.",
           "format": "string",
           "isRequired": false,
-          "default": "https://search.worldbank.org/api/v2"
+          "default": "https://search.worldbank.org/api/v3"
         },
         {
           "name": "WORLDBANK_DEFAULT_PER_PAGE",

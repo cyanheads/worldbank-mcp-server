@@ -41,7 +41,7 @@ vi.mock('@/config/server-config.js', () => ({
     apiBaseUrl: 'https://api.worldbank.org/v2',
     pipBaseUrl: 'https://api.worldbank.org/pip/v1',
     projectsBaseUrl: 'https://search.worldbank.org/api/v3',
-    documentsBaseUrl: 'https://search.worldbank.org/api/v2',
+    documentsBaseUrl: 'https://search.worldbank.org/api/v3',
     defaultPerPage: 50,
     catalogCacheTtlMs: 60_000,
   }),
@@ -131,7 +131,7 @@ function serveProjects(projects: () => Response) {
 function serveDocuments(documents: () => Response) {
   fetchMock.mockImplementation(async (input) => {
     const url = String(input instanceof Request ? input.url : input);
-    if (url.startsWith('https://search.worldbank.org/api/v2/wds?')) return documents();
+    if (url.startsWith('https://search.worldbank.org/api/v3/wds?')) return documents();
     throw new Error(`unmocked fetch: ${url}`);
   });
 }
