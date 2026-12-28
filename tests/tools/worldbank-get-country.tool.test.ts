@@ -6,6 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@/services/worldbank/worldbank-service.js', () => ({
@@ -395,5 +396,253 @@ describe('worldbankGetCountry', () => {
     const blocks = worldbankGetCountry.format!(sparseCountry);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('N/A');
+  });
+
+  // ─── Input handling characterization & tools/list contract ────────────────
+
+  async function fetchServedCountryTool() {
+    const { worldbankGetCountry } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+    );
+    const worker = createWorkerHandler({
+      name: 'worldbank-mcp-server',
+      title: 'worldbank-mcp-server',
+      tools: [worldbankGetCountry] as never,
+    });
+    const response = await worker.fetch(
+      new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'MCP-Protocol-Version': '2026-07-28',
+          'Mcp-Method': 'tools/list',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/list',
+          params: {
+            _meta: {
+              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+              'io.modelcontextprotocol/clientCapabilities': {},
+            },
+          },
+        }),
+      }),
+      {} as never,
+      { waitUntil() {}, passThroughOnException() {} } as never,
+    );
+    const body = await response.text();
+    const frame = body.trimStart().startsWith('{')
+      ? body
+      : (body
+          .split('\n')
+          .find((line) => line.startsWith('data:'))
+          ?.slice(5) ?? '');
+    const tools = (JSON.parse(frame) as { result: { tools: Array<{ inputSchema: unknown }> } })
+      .result.tools;
+    return tools[0]!;
+  }
+
+  it('serves a country_code-only inputSchema in tools/list', async () => {
+    const served = await fetchServedCountryTool();
+    expect(JSON.stringify(served.inputSchema)).toBe(
+      JSON.stringify({
+        type: 'object',
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        properties: {
+          country_code: {
+            type: 'string',
+            pattern: '^[A-Za-z0-9]{2,3}$',
+            description:
+              'One ISO2 (US), ISO3 (USA), or World Bank aggregate (EAS, HIC, WLD) code; not "all" or a list.',
+          },
+        },
+        required: ['country_code'],
+        additionalProperties: false,
+      }),
+    );
+  });
+
+  it('preserves canonical country_code handling for padded values, case-style folds, and invalid inputs', async () => {
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    const getCountry = vi.fn().mockResolvedValue(mockCountry);
+    vi.mocked(getWorldBankApiService).mockReturnValue({ getCountry } as never);
+
+    const { worldbankGetCountry } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+    );
+
+    const padded = await runToolContract(worldbankGetCountry, { country_code: ' us ' });
+    expect(padded.isError).toBeFalsy();
+    expect(getCountry).toHaveBeenLastCalledWith('us', expect.anything());
+
+    const caseFold = await runToolContract(worldbankGetCountry, { countryCode: 'US' } as never);
+    expect(caseFold.isError).toBeFalsy();
+    expect(getCountry).toHaveBeenLastCalledWith('US', expect.anything());
+
+    getCountry.mockClear();
+    for (const bad of ['Kenya', '', '   ']) {
+      const rejected = await runToolContract(worldbankGetCountry, { country_code: bad });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+      });
+    }
+    expect(getCountry).not.toHaveBeenCalled();
+  });
+
+  // ─── country input alias (#126) ───────────────────────────────────────────
+
+  const kenyaRecord = {
+    id: 'KEN',
+    iso2: 'KE',
+    name: 'Kenya',
+    region: { id: 'SSF', name: 'Sub-Saharan Africa' },
+    incomeLevel: { id: 'LMC', name: 'Lower middle income' },
+    lendingType: 'Blend',
+    capitalCity: 'Nairobi',
+    longitude: '36.8126',
+    latitude: '-1.27975',
+    isAggregate: false,
+  };
+
+  const worldRecord = {
+    id: 'WLD',
+    iso2: '1W',
+    name: 'World',
+    region: { id: 'NA', name: 'Aggregates' },
+    incomeLevel: { id: 'NA', name: 'Aggregates' },
+    lendingType: 'Aggregates',
+    capitalCity: '',
+    longitude: '',
+    latitude: '',
+    isAggregate: true,
+  };
+
+  it.each([
+    ['ISO3 via country', { country: 'KEN' }, 'KEN', kenyaRecord],
+    ['ISO2 via country', { country: 'KE' }, 'KE', kenyaRecord],
+    ['aggregate via country', { country: 'WLD' }, 'WLD', worldRecord],
+    ['padded value via country', { country: ' ken ' }, 'ken', kenyaRecord],
+    ['Title-case Country alias', { Country: 'KEN' }, 'KEN', kenyaRecord],
+    ['UPPERCASE COUNTRY alias', { COUNTRY: 'KEN' }, 'KEN', kenyaRecord],
+  ])(
+    'accepts %s and returns matching structuredContent and formatted text',
+    async (_label, args, expectedForwardedCode, record) => {
+      const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+      const getCountry = vi.fn().mockResolvedValue(record);
+      vi.mocked(getWorldBankApiService).mockReturnValue({ getCountry } as never);
+
+      const { worldbankGetCountry } = await import(
+        '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+      );
+      const result = await runToolContract(worldbankGetCountry, args as never);
+
+      expect(result.isError).toBeFalsy();
+      expect(getCountry).toHaveBeenCalledWith(expectedForwardedCode, expect.anything());
+      expect(result.structuredContent).toEqual(record);
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      expect(text).toContain(`${record.name} (${record.id})`);
+      expect(text).toContain(`**ISO2:** ${record.iso2}`);
+      expect(text).toContain(`**Is Aggregate:** ${record.isAggregate ? 'Yes' : 'No'}`);
+    },
+  );
+
+  it.each([
+    ['country name', { country: 'Kenya' }],
+    ['empty string', { country: '' }],
+    ['whitespace only', { country: '   ' }],
+  ])(
+    'rejects invalid aliased input (%s) before calling the service, noting the alias on both surfaces',
+    async (_label, args) => {
+      const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+      const getCountry = vi.fn().mockResolvedValue(mockCountry);
+      vi.mocked(getWorldBankApiService).mockReturnValue({ getCountry } as never);
+
+      const { worldbankGetCountry } = await import(
+        '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+      );
+      const result = await runToolContract(worldbankGetCountry, args as never);
+
+      expect(result.isError).toBe(true);
+      expect(getCountry).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining('country_code'),
+          data: {
+            reason: 'invalid_arguments',
+            input: { aliased: [{ alias: 'country', target: 'country_code' }] },
+            recovery: { hint: expect.stringContaining('Validated country as country_code.') },
+          },
+        },
+      });
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      expect(text).toContain('worldbank_list_countries');
+      expect(text).toContain('Validated country as country_code.');
+    },
+  );
+
+  it.each([['all'], ['ALL']])(
+    'rejects aliased %j pre-request in the handler as multiple_countries on both surfaces',
+    async (code) => {
+      const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+      const getCountry = vi.fn().mockResolvedValue(mockCountry);
+      vi.mocked(getWorldBankApiService).mockReturnValue({ getCountry } as never);
+
+      const { worldbankGetCountry } = await import(
+        '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+      );
+      const result = await runToolContract(worldbankGetCountry, { country: code } as never);
+
+      expect(result.isError).toBe(true);
+      expect(getCountry).not.toHaveBeenCalled();
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'multiple_countries',
+            countryCode: code,
+            recovery: { hint: expect.stringContaining('worldbank_list_countries') },
+          },
+        },
+      });
+      const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+      expect(text).toContain(`"${code}"`);
+      expect(text).toContain('reason multiple_countries');
+      expect(text).toMatch(/Recovery:.*worldbank_list_countries/);
+    },
+  );
+
+  it('rejects sending both country and country_code with the collision hint on both surfaces', async () => {
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    const getCountry = vi.fn().mockResolvedValue(mockCountry);
+    vi.mocked(getWorldBankApiService).mockReturnValue({ getCountry } as never);
+
+    const { worldbankGetCountry } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
+    );
+    const result = await runToolContract(worldbankGetCountry, {
+      country: 'KEN',
+      country_code: 'KEN',
+    } as never);
+
+    expect(result.isError).toBe(true);
+    expect(getCountry).not.toHaveBeenCalled();
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          reason: 'invalid_arguments',
+          recovery: {
+            hint: 'country is an alias of country_code; send one of them, not both.',
+          },
+        },
+      },
+    });
+    const text = result.content.map((block) => ('text' in block ? block.text : '')).join('\n');
+    expect(text).toContain('country is an alias of country_code; send one of them, not both.');
   });
 });

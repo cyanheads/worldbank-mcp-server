@@ -18,6 +18,7 @@ export const worldbankGetCountry = tool('worldbank_get_country', {
   description:
     'Fetch metadata for one country or aggregate: ISO codes, region, income level, lending type, capital, and coordinates. Browse codes with worldbank_list_countries.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { country: 'country_code' },
   input: z.object({
     country_code: z
       .string()
