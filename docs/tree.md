@@ -1,6 +1,6 @@
 # worldbank-mcp-server - Directory Structure
 
-Generated on: 2026-12-24 05:36:48
+Generated on: 2026-12-28 18:49:23
 
 ```text
 worldbank-mcp-server/
@@ -139,7 +139,6 @@ worldbank-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
