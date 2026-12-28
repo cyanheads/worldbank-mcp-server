@@ -48,21 +48,53 @@ const FORM_FREQUENCY: Record<PeriodForm, Frequency> = {
 };
 
 /**
+ * Format one suggested `frequency`, pairing it with the enclosing `date_range`
+ * when `dateRange` is finer than `target` so a caller executing the suggestion
+ * verbatim never hits the coarser-frequency `invalid_params` guard.
+ */
+function formatFrequencyAlternative(target: Frequency, dateRange: string | undefined): string {
+  if (dateRange) {
+    const resolved = resolveDateRangeFrequency(dateRange, FREQUENCY_FORM[target]);
+    if (resolved?.kind === 'coarser') {
+      return `date_range "${resolved.suggestedDateRange}" with frequency "${target}"`;
+    }
+  }
+  return `frequency "${target}"`;
+}
+
+/** Format multiple frequency alternatives, rewriting only those coarser than `dateRange`. */
+function formatFrequencyAlternatives(
+  targets: readonly Frequency[],
+  dateRange: string | undefined,
+): string {
+  const needsRewrite =
+    dateRange !== undefined &&
+    targets.some(
+      (target) => resolveDateRangeFrequency(dateRange, FREQUENCY_FORM[target])?.kind === 'coarser',
+    );
+  if (!needsRewrite) return `frequency ${targets.map((f) => `"${f}"`).join(' or ')}`;
+  return targets.map((target) => formatFrequencyAlternative(target, dateRange)).join(' or ');
+}
+
+/**
  * The notice for a quarter or month `date_range` whose rows are all null, which
  * is how a source publishing several forms answers a form a series lacks: it
  * spells the same span at the other two forms (`2024Q1:2024Q4` → `2024M01:2024M12`
- * and `2024`). Undefined for a year window, which selects the annual rows.
+ * and `2024`). When `frequency` was passed, each alternative pairs its rewritten
+ * `date_range` with the matching `frequency`. Undefined for a year window, which
+ * selects the annual rows.
  */
-function allNullWindowNotice(dateRange: string): string | undefined {
+function allNullWindowNotice(dateRange: string, frequency?: Frequency): string | undefined {
   const form = periodForm(dateRange.split(':')[0] ?? '');
   const span = parseDateWindow(dateRange);
   if (!span || (form !== 'quarter' && form !== 'month')) return;
   const other = form === 'quarter' ? 'month' : 'quarter';
-  return (
-    `Every observation in date_range "${dateRange}" is null: this series may not publish ${FORM_FREQUENCY[form]} values. ` +
-    `Ask for the same span by ${other} ("${formatSpanAtForm(span, other)}") ` +
-    `or by year ("${formatSpanAtForm(span, 'year')}"), or pair frequency with date_range, mrv, or mrnev.`
-  );
+  const otherSpan = formatSpanAtForm(span, other);
+  const yearSpan = formatSpanAtForm(span, 'year');
+  if (frequency !== undefined) {
+    return `Every observation in date_range "${dateRange}" is null: this series may not publish ${FORM_FREQUENCY[form]} values. Ask for the same span by ${other} (date_range "${otherSpan}" with frequency "${FORM_FREQUENCY[other]}") or by year (date_range "${yearSpan}" with frequency "annual"), omit frequency, or use mrv or mrnev.`;
+  }
+  return `Every observation in date_range "${dateRange}" is null: this series may not publish ${FORM_FREQUENCY[form]} values. Ask for the same span by ${other} ("${otherSpan}") or by year ("${yearSpan}"), or pair frequency with date_range, mrv, or mrnev.`;
 }
 
 /**
@@ -184,7 +216,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
       )
       .optional()
       .describe(
-        'Period or colon range, earliest first: YYYY, YYYYQ1–Q4, or YYYYM01–M12 (e.g. 2010:2023). With finer frequency, expands span; without, multi-form series use window form (null-filled with a notice where lacked) and single-form keep overlaps. Outside-coverage windows return empty.',
+        'Period or colon range, earliest first: YYYY, YYYYQ1–Q4, or YYYYM01–M12 (e.g. 2010:2023). With frequency, filters strictly to that form (expanding coarser spans); without, multi-form series use window form (null-filled with a notice where lacked) and single-form keep overlaps. Outside-coverage windows return empty.',
       ),
     mrv: z
       .number()
@@ -213,7 +245,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
       ])
       .optional()
       .describe(
-        'Period form for multi-frequency series: annual (default; a series with no annual periods keeps its own), quarterly, or monthly. Pairs with mrv, mrnev, matching/coarser date_range, or alone. A form the series lacks returns empty or null rows with a notice.',
+        'Period form: annual (default when omitted; a series with no annual periods keeps its own), quarterly, or monthly. Pairs with mrv, mrnev, matching/coarser date_range, or alone; explicit frequency filters strictly and returns empty or null rows with a notice when lacked.',
       ),
     dimension_value: z
       .string()
@@ -641,6 +673,8 @@ export const worldbankGetData = tool('worldbank_get_data', {
         effectiveDateRange = resolved.dateRange;
         rewrittenFromDateRange = dateRange;
         strictFrequency = true;
+      } else if (resolved?.kind === 'same') {
+        strictFrequency = true;
       }
     }
 
@@ -766,19 +800,35 @@ export const worldbankGetData = tool('worldbank_get_data', {
       );
     }
     const published = (result.periodForms ?? []).map((form) => FORM_FREQUENCY[form]);
+    const unsupportedFrequency =
+      result.total === 0 &&
+      frequency !== undefined &&
+      published.length > 0 &&
+      !published.includes(frequency);
+    const emptyFrequencyDateWindow =
+      result.total === 0 &&
+      frequency !== undefined &&
+      effectiveDateRange !== undefined &&
+      published.length === 0 &&
+      !result.dateFilterDropped;
     if (result.overlapCheckUnavailable) {
       notices.push(
         `The World Bank returned no rows for "${effectiveDateRange}". It could not check overlapping periods at another frequency. Repeat the same call to check coverage.`,
       );
-    } else if (
-      result.total === 0 &&
-      frequency &&
-      published.length > 0 &&
-      !published.includes(frequency)
-    ) {
+    } else if (unsupportedFrequency) {
+      const subject =
+        result.indicators.length > 1
+          ? `${result.indicators.map((ind) => `"${ind.id}"`).join(', ')} publish`
+          : `"${result.indicator.id}" publishes`;
+      const alternative = formatFrequencyAlternative(published[0] as Frequency, effectiveDateRange);
       notices.push(
-        `"${result.indicator.id}" publishes no ${frequency} periods — only ${published.join(' and ')} ones — ` +
-          `so frequency "${frequency}" has nothing to return. Use frequency "${published[0]}", or omit frequency.`,
+        `${subject} no ${frequency} periods — only ${published.join(' and ')} ones — so frequency "${frequency}" has nothing to return. Use ${alternative}, or omit frequency.`,
+      );
+    } else if (emptyFrequencyDateWindow) {
+      const others = FREQUENCIES.filter((f) => f !== frequency);
+      const seriesNoun = result.indicators.length > 1 ? 'these series' : 'this series';
+      notices.push(
+        `No ${frequency} observations returned for "${effectiveDateRange}" with frequency "${frequency}": ${seriesNoun} may not publish ${frequency} periods, or may have no data in that window. Try ${formatFrequencyAlternatives(others, effectiveDateRange)}, broaden date_range, or omit frequency.`,
       );
     } else if (result.total === 0 && frequency && !effectiveDateRange) {
       const others = FREQUENCIES.filter((f) => f !== frequency).map((f) => `"${f}"`);
@@ -797,7 +847,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
             : 'No observations returned for the requested filter. ' +
               "Try broadening the date range, removing date filters, or using mrnev=1 to fetch each country's latest available value.",
       );
-    } else if (result.data.length === 0) {
+    } else if (result.data.length === 0 && result.page > result.pages) {
       notices.push(
         pagePastEndNotice({
           noun: ['observation', 'observations'],
@@ -806,6 +856,12 @@ export const worldbankGetData = tool('worldbank_get_data', {
           perPage: result.perPage,
           total: result.total,
         }),
+      );
+    } else if (result.data.length === 0 && frequency) {
+      const seen =
+        published.length > 0 ? ` (only ${published.join(' and ')} periods appeared here)` : '';
+      notices.push(
+        `No ${frequency} observations appeared on page ${result.page} of ${result.pages}${seen}. Narrow countries or pass date_range, mrv, or mrnev to isolate indicators that publish ${frequency} periods, or check later pages.`,
       );
     }
     const requestedForm = effectiveDateRange
@@ -818,7 +874,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
         : (result.periodForms ?? []).includes(requestedForm));
     const allNull =
       effectiveDateRange && result.allNull && rowsMatchRequestedForm
-        ? allNullWindowNotice(effectiveDateRange)
+        ? allNullWindowNotice(effectiveDateRange, frequency)
         : undefined;
     if (allNull) notices.push(allNull);
     /**
@@ -854,11 +910,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
       );
     }
     const skipMissing =
-      result.overlapCheckUnavailable ||
-      (result.total === 0 &&
-        frequency !== undefined &&
-        published.length > 0 &&
-        !published.includes(frequency));
+      result.overlapCheckUnavailable || unsupportedFrequency || emptyFrequencyDateWindow;
     if (!skipMissing && result.missingCountries?.length) {
       notices.push(`No observations returned for ${result.missingCountries.join(', ')}.`);
     }

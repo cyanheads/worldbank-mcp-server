@@ -1289,4 +1289,542 @@ describe('worldbank_get_data country handling, end to end', () => {
     expect(xmlDegraded.isError).toBeFalsy();
     expect((xmlDegraded.structuredContent as { notice?: string }).notice).toBeUndefined();
   });
+
+  // ─── Canonical missing/uncovered-economy deduplication (#124) ─────────────
+
+  it('keeps single-code and same-length missing lists at zero /v2/country fetches and preserves distinct mixed-length codes', async () => {
+    const droppedAnnualUsa = [
+      { page: 1, pages: 1, per_page: 20000, total: 2, sourceid: '2', lastupdated: '2026-12-16' },
+      [
+        {
+          indicator: { id: 'NY.GDP.MKTP.CD', value: 'GDP (current US$)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2025',
+          value: 30_769_700_000_000,
+          unit: '',
+          obs_status: '',
+          decimal: 0,
+        },
+        {
+          indicator: { id: 'NY.GDP.MKTP.CD', value: 'GDP (current US$)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2024',
+          value: 29_298_013_000_000,
+          unit: '',
+          obs_status: '',
+          decimal: 0,
+        },
+      ],
+    ];
+    serve({ data: () => droppedAnnualUsa });
+
+    for (const [countries, expected] of [
+      ['US', 'No observations returned for US.'],
+      ['US;GB', 'No observations returned for US, GB.'],
+      ['USA;GBR', 'No observations returned for USA, GBR.'],
+    ] as const) {
+      fetchMock.mockClear();
+      initWorldBankApiService({} as never, createInMemoryStorage());
+      const res = await call({
+        indicator_id: 'NY.GDP.MKTP.CD',
+        countries,
+        date_range: '1800:1805',
+      });
+      expect(res.isError).toBeFalsy();
+      const notice = (res.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain(expected);
+      expect(textOf(res)).toContain(expected);
+      expect(urls().some((u) => new URL(u).pathname === '/v2/country')).toBe(false);
+    }
+
+    // Distinct mixed-length codes must never collapse.
+    fetchMock.mockClear();
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    const distinctMixed = await call({
+      indicator_id: 'NY.GDP.MKTP.CD',
+      countries: 'US;GBR',
+      date_range: '1800:1805',
+    });
+    expect(distinctMixed.isError).toBeFalsy();
+    const distinctNotice = (distinctMixed.structuredContent as { notice?: string }).notice ?? '';
+    expect(distinctNotice).toContain('No observations returned for US, GBR.');
+    expect(textOf(distinctMixed)).toContain('No observations returned for US, GBR.');
+  });
+
+  it.each([
+    { countries: 'US;USA', expectedMissing: 'US' },
+    { countries: 'USA;US', expectedMissing: 'USA' },
+    { countries: 'us;USA', expectedMissing: 'us' },
+    {
+      countries: 'US;United States',
+      expectedMissing: 'US',
+      expectedResolved: '"United States" resolved as USA.',
+    },
+    {
+      countries: 'United States;US',
+      expectedMissing: 'USA',
+      expectedResolved: '"United States" resolved as USA.',
+    },
+    {
+      countries: 'KR;KOR;South Korea',
+      expectedMissing: 'KR',
+      expectedResolved: '"South Korea" resolved as KOR.',
+    },
+    {
+      countries: 'GB;UK',
+      expectedMissing: 'GB',
+      expectedResolved: '"UK" resolved as GBR.',
+    },
+    { countries: 'LS;LSO', expectedMissing: 'LS' },
+    { countries: 'HIC;XD', expectedMissing: 'HIC' },
+    { countries: 'SSF;ZG', expectedMissing: 'SSF' },
+  ])(
+    'deduplicates canonical missing economy for $countries on empty date_range ($expectedMissing)',
+    async ({ countries, expectedMissing, expectedResolved }) => {
+      serve({
+        data: () => [
+          {
+            page: 1,
+            pages: 1,
+            per_page: 20000,
+            total: 1,
+            sourceid: '2',
+            lastupdated: '2026-12-16',
+          },
+          [
+            {
+              indicator: { id: 'NY.GDP.MKTP.CD', value: 'GDP (current US$)' },
+              country: { id: 'US', value: 'United States' },
+              countryiso3code: 'USA',
+              date: '2025',
+              value: 30_769_700_000_000,
+              unit: '',
+              obs_status: '',
+              decimal: 0,
+            },
+          ],
+        ],
+      });
+
+      const res = await call({
+        indicator_id: 'NY.GDP.MKTP.CD',
+        countries,
+        date_range: '1800:1805',
+      });
+      expect(res.isError).toBeFalsy();
+      const notice = (res.structuredContent as { notice?: string }).notice ?? '';
+      const expectedSentence = `No observations returned for ${expectedMissing}.`;
+      expect(notice).toContain(expectedSentence);
+      expect(notice).not.toContain(`No observations returned for ${expectedMissing},`);
+      if (expectedResolved) expect(notice).toContain(expectedResolved);
+      expect(textOf(res)).toContain(expectedSentence);
+      expect(urls().filter((u) => new URL(u).pathname === '/v2/country')).toHaveLength(1);
+    },
+  );
+
+  it('deduplicates WLD;1W on standard HD.HCI.OVRL across page 1, past-end page, mrv, and mrnev', async () => {
+    // Live-captured 4-row HD.HCI.OVRL fixture for WLD;1W;USA (2017:2020).
+    const hci2017To2020 = [
+      { page: 1, pages: 1, per_page: 20000, total: 4, sourceid: '63', lastupdated: '2020-09-21' },
+      [
+        {
+          indicator: { id: 'HD.HCI.OVRL', value: 'Human Capital Index (HCI) (scale 0-1)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2020',
+          value: 0.701764345169067,
+          unit: '',
+          obs_status: '',
+          decimal: 1,
+        },
+        {
+          indicator: { id: 'HD.HCI.OVRL', value: 'Human Capital Index (HCI) (scale 0-1)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2019',
+          value: null,
+          unit: '',
+          obs_status: '',
+          decimal: 1,
+        },
+        {
+          indicator: { id: 'HD.HCI.OVRL', value: 'Human Capital Index (HCI) (scale 0-1)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2018',
+          value: 0.713683247566223,
+          unit: '',
+          obs_status: '',
+          decimal: 1,
+        },
+        {
+          indicator: { id: 'HD.HCI.OVRL', value: 'Human Capital Index (HCI) (scale 0-1)' },
+          country: { id: 'US', value: 'United States' },
+          countryiso3code: 'USA',
+          date: '2017',
+          value: 0.762,
+          unit: '',
+          obs_status: '',
+          decimal: 1,
+        },
+      ],
+    ];
+    serve({ data: () => hci2017To2020 });
+
+    const page1 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'WLD;1W;USA',
+      date_range: '2017:2020',
+      page: 1,
+    });
+    expect(page1.isError).toBeFalsy();
+    const page1Notice = (page1.structuredContent as { notice?: string }).notice ?? '';
+    expect(page1Notice).toBe('No observations returned for WLD.');
+    expect(textOf(page1)).toContain('No observations returned for WLD.');
+
+    const lowerFirst = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: '1w;WLD;USA',
+      date_range: '2017:2020',
+      page: 1,
+    });
+    expect((lowerFirst.structuredContent as { notice?: string }).notice).toBe(
+      'No observations returned for 1w.',
+    );
+
+    // Cold past-end page: pageRows is empty, so checkDataCoverage lazily loads /v2/country once.
+    fetchMock.mockClear();
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    const pastEnd = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'WLD;1W;USA',
+      date_range: '2017:2020',
+      page: 2,
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    const pastEndNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+    expect(pastEndNotice).toContain('Page 2 is past the end');
+    expect(pastEndNotice).toContain('No observations returned for WLD.');
+    expect(pastEndNotice).not.toContain('WLD, 1W');
+    expect(textOf(pastEnd)).toContain('No observations returned for WLD.');
+    expect(urls().filter((u) => new URL(u).pathname === '/v2/country')).toHaveLength(1);
+
+    // mrv with mixed ISO3+ISO2 aggregate pair
+    const mrvRes = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'WLD;1W;USA',
+      mrv: 1,
+    });
+    expect((mrvRes.structuredContent as { notice?: string }).notice).toBe(
+      'No observations returned for WLD.',
+    );
+
+    // mrnev missingLatestCodes when WLD/1W has only null rows (cold empty selection)
+    fetchMock.mockClear();
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    serve({
+      data: () => page([row('1W', 'WLD', 'World', null)]),
+    });
+    const mrnevNullOnly = await call({
+      countries: 'WLD;1W',
+      mrnev: 1,
+    });
+    expect(mrnevNullOnly.isError).toBeFalsy();
+    const mrnevNotice = (mrnevNullOnly.structuredContent as { notice?: string }).notice ?? '';
+    expect(mrnevNotice).toContain('No non-null value selected for WLD.');
+    expect(mrnevNotice).not.toContain('WLD, 1W');
+    expect(textOf(mrnevNullOnly)).toContain('No non-null value selected for WLD.');
+    expect(urls().filter((u) => new URL(u).pathname === '/v2/country')).toHaveLength(1);
+  });
+
+  it('deduplicates uncoveredCountries on source_id 63 with singular wording for one canonical economy and plural for two', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.pathname === '/v2/country') return Response.json(LISTING);
+      if (url.pathname === '/v2/source/63') {
+        return Response.json([
+          { page: 1, pages: 1, per_page: 50, total: 1 },
+          [{ id: '63', name: 'Human Capital Index' }],
+        ]);
+      }
+      if (url.pathname === '/v2/source/63/indicator/HD.HCI.OVRL') {
+        return Response.json([
+          { page: 1, pages: 1, per_page: 50, total: 1 },
+          [
+            {
+              id: 'HD.HCI.OVRL',
+              name: 'Human Capital Index (HCI) (scale 0-1)',
+              source: { id: '63', value: 'Human Capital Index' },
+            },
+          ],
+        ]);
+      }
+      if (url.pathname === '/v2/sources/63/concepts') {
+        return Response.json({
+          source: [
+            {
+              id: '63',
+              name: 'Human Capital Index',
+              concept: [{ id: 'Country' }, { id: 'Series' }, { id: 'Time' }],
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/v2/sources/63/country') {
+        return Response.json({
+          pages: 1,
+          source: [{ concept: [{ variable: [{ id: 'USA', value: 'United States' }] }] }],
+        });
+      }
+      if (url.pathname === '/v2/sources/63/time') {
+        return Response.json({
+          pages: 1,
+          source: [{ concept: [{ variable: [{ id: 'YR2020', value: '2020' }] }] }],
+        });
+      }
+      if (url.pathname.startsWith('/v2/sources/63/country/USA/series/HD.HCI.OVRL')) {
+        return Response.json({
+          pages: 1,
+          source: {
+            id: '63',
+            name: 'Human Capital Index',
+            data: [
+              {
+                variable: [
+                  { concept: 'Country', id: 'USA', value: 'United States' },
+                  { concept: 'Series', id: 'HD.HCI.OVRL', value: 'Human Capital Index' },
+                  { concept: 'Time', id: 'YR2020', value: '2020' },
+                ],
+                value: 0.701764345169067,
+              },
+            ],
+          },
+        });
+      }
+      throw new Error(`unmocked fetch: ${url.href}`);
+    });
+
+    const singleCanonical = await runToolContract(
+      worldbankGetData,
+      {
+        source_id: '63',
+        indicator_id: 'HD.HCI.OVRL',
+        countries: 'WLD;1W;USA',
+        date_range: '2017:2020',
+      },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(singleCanonical.isError).toBeFalsy();
+    const singularExpected =
+      'Human Capital Index (source 63) publishes no data for WLD, so that code was left out of the query.';
+    expect((singleCanonical.structuredContent as { notice?: string }).notice).toBe(
+      singularExpected,
+    );
+    expect(textOf(singleCanonical)).toContain(singularExpected);
+
+    // Other side of pluralization rule: two distinct canonical uncovered economies keep plural wording.
+    const twoCanonical = await runToolContract(
+      worldbankGetData,
+      {
+        source_id: '63',
+        indicator_id: 'HD.HCI.OVRL',
+        countries: 'WLD;1W;HIC;USA',
+        date_range: '2017:2020',
+      },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(twoCanonical.isError).toBeFalsy();
+    const pluralExpected =
+      'Human Capital Index (source 63) publishes no data for WLD, HIC, so those codes were left out of the query.';
+    expect((twoCanonical.structuredContent as { notice?: string }).notice).toBe(pluralExpected);
+    expect(textOf(twoCanonical)).toContain(pluralExpected);
+  });
+
+  it('deduplicates WLD;1W on multi-page and past-end no-date reads (missingCodesFromSource) with zero extra requests', async () => {
+    serve({
+      data: (_codes, _id, url) => {
+        const p = Number(url.searchParams.get('page') ?? '1');
+        return [
+          { page: p, pages: 4, per_page: 2, total: 8, sourceid: '63', lastupdated: '2020-09-21' },
+          p === 1 ? [row('IN', 'IND', 'India', 0.49), row('US', 'USA', 'United States', 0.7)] : [],
+        ];
+      },
+      sourceCountries: (sourceId) => ({
+        pages: 1,
+        source: [
+          {
+            id: sourceId,
+            concept: [
+              {
+                id: 'Country',
+                variable: [
+                  { id: 'IND', value: 'India' },
+                  { id: 'USA', value: 'United States' },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    });
+
+    const page1 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;WLD;1W;IND',
+      noScope: true,
+      per_page: 2,
+      page: 1,
+    });
+    const page10 = await call({
+      indicator_id: 'HD.HCI.OVRL',
+      countries: 'USA;1w;WLD;IND',
+      noScope: true,
+      per_page: 2,
+      page: 10,
+    });
+
+    expect(page1.isError).toBeFalsy();
+    expect((page1.structuredContent as { notice?: string }).notice).toBe(
+      'No observations returned for WLD.',
+    );
+    expect(textOf(page1)).toContain('No observations returned for WLD.');
+
+    expect(page10.isError).toBeFalsy();
+    const p10Notice = (page10.structuredContent as { notice?: string }).notice ?? '';
+    expect(p10Notice).toContain('Page 10 is past the end');
+    expect(p10Notice).toContain('No observations returned for 1w.');
+    expect(p10Notice).not.toContain('1w, WLD');
+    expect(textOf(page10)).toContain('No observations returned for 1w.');
+
+    expect(urls().filter((u) => new URL(u).pathname.includes('/indicator/'))).toHaveLength(2);
+    expect(urls().filter((u) => new URL(u).pathname === '/v2/sources/63/country')).toHaveLength(1);
+    expect(urls().filter((u) => new URL(u).pathname === '/v2/country')).toHaveLength(1);
+  });
+
+  it('degrades cleanly to raw dedup when optional /v2/country fails for mixed-length missing codes and propagates caller abort', async () => {
+    for (const listingResponse of [
+      () => new Response('Server error', { status: 500 }),
+      () => Response.json([{ message: [INVALID_VALUE] }]),
+      () => Response.json([{ page: 0, pages: 0, per_page: 0, total: 0 }, []]),
+      () => Response.json({}),
+      () => Response.json([]),
+      () => Response.json(null),
+      () => Response.json('oops'),
+      () => Response.json([null, []]),
+      () => Response.json([{ page: 1, pages: 1, per_page: 10000, total: 1 }, {}]),
+    ]) {
+      fetchMock.mockClear();
+      initWorldBankApiService({} as never, createInMemoryStorage());
+      serve({
+        data: () => [
+          {
+            page: 1,
+            pages: 1,
+            per_page: 20000,
+            total: 1,
+            sourceid: '2',
+            lastupdated: '2026-12-16',
+          },
+          [row('US', 'USA', 'United States', 100)],
+        ],
+        listing: listingResponse,
+      });
+
+      const degraded = await call({
+        indicator_id: 'NY.GDP.MKTP.CD',
+        countries: 'US;USA',
+        date_range: '1800:1805',
+      });
+      expect(degraded.isError).toBeFalsy();
+      const notice = (degraded.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('No observations returned for US, USA.');
+      expect(textOf(degraded)).toContain('No observations returned for US, USA.');
+      expect(urls().filter((u) => new URL(u).pathname === '/v2/country')).toHaveLength(1);
+    }
+
+    // Malformed page 2 on multi-page optional /v2/country degrades cleanly.
+    fetchMock.mockClear();
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    let countryPageCalls = 0;
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 1, sourceid: '2', lastupdated: '2026-12-16' },
+        [row('US', 'USA', 'United States', 100)],
+      ],
+      listing: () => {
+        countryPageCalls++;
+        return countryPageCalls === 1
+          ? Response.json([{ page: 1, pages: 2, per_page: 10000, total: 2 }, [ENTITIES[0]]])
+          : Response.json({});
+      },
+    });
+    const badPage2 = await call({
+      indicator_id: 'NY.GDP.MKTP.CD',
+      countries: 'US;USA',
+      date_range: '1800:1805',
+    });
+    expect(badPage2.isError).toBeFalsy();
+    expect((badPage2.structuredContent as { notice?: string }).notice).toContain(
+      'No observations returned for US, USA.',
+    );
+
+    // Malformed JSON 200 payloads on optional /v2/sources/{s}/country degrade cleanly (0 TypeError).
+    for (const sourcePayload of [
+      {},
+      [],
+      null,
+      'oops',
+      { pages: 'bad', source: [] },
+      { pages: -1, source: [] },
+    ]) {
+      fetchMock.mockClear();
+      initWorldBankApiService({} as never, createInMemoryStorage());
+      serve({
+        data: () => [
+          { page: 1, pages: 5, per_page: 5, total: 22, sourceid: '63', lastupdated: '2020-09-21' },
+          [row('IN', 'IND', 'India', 0.49)],
+        ],
+        sourceCountries: () => Response.json(sourcePayload),
+      });
+      const sourceDegraded = await call({
+        indicator_id: 'HD.HCI.OVRL',
+        countries: 'USA;WLD;IND',
+        noScope: true,
+        per_page: 5,
+        page: 1,
+      });
+      expect(sourceDegraded.isError).toBeFalsy();
+      expect((sourceDegraded.structuredContent as { notice?: string }).notice).toBeUndefined();
+    }
+
+    // Caller abort during optional dedup lookup always propagates.
+    fetchMock.mockClear();
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    const controller = new AbortController();
+    const cause = serviceUnavailable('Client disconnected');
+    serve({
+      data: () => [
+        { page: 1, pages: 1, per_page: 20000, total: 1, sourceid: '2', lastupdated: '2026-12-16' },
+        [row('US', 'USA', 'United States', 100)],
+      ],
+      listing: () => {
+        controller.abort(cause);
+        return Response.json(LISTING);
+      },
+    });
+    await expect(
+      getWorldBankApiService().getData(
+        {
+          indicatorId: 'NY.GDP.MKTP.CD',
+          countries: 'US;USA',
+          dateRange: '1800:1805',
+          page: 1,
+          perPage: 50,
+        },
+        createMockContext({ signal: controller.signal }),
+      ),
+    ).rejects.toBe(cause);
+  });
 });

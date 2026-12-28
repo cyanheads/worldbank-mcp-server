@@ -1840,7 +1840,7 @@ describe('WorldBankApiService.getData — source-scoped path', () => {
     expect(requestedPaths()).toEqual(['/v2/country/US/indicator/NY.GDP.PCAP.CD', '/v2/country']);
   });
 
-  it('keeps single-form overlap for matching dateRange+frequency and filters strictly for finer frequency', async () => {
+  it('keeps overlap when frequency is omitted and enforces explicit frequency on same-form and finer dateRange with zero data requests when lacking', async () => {
     const qObs = (time: string, value: number): Obs => ({
       country: ['CHL', 'Chile'],
       time,
@@ -1874,7 +1874,45 @@ describe('WorldBankApiService.getData — source-scoped path', () => {
       ]),
     });
 
-    const overlap = await service.getData(
+    const noFrequencyOverlap = await service.getData(
+      {
+        sourceId: '20',
+        indicatorId: 'DP.DOD.DECD.CR.BC.CD',
+        countries: ['CHL'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(noFrequencyOverlap.data.map((d) => d.date)).toEqual([
+      '2020Q4',
+      '2020Q3',
+      '2020Q2',
+      '2020Q1',
+    ]);
+
+    const matchingQuarter = await service.getData(
+      {
+        sourceId: '20',
+        indicatorId: 'DP.DOD.DECD.CR.BC.CD',
+        countries: ['CHL'],
+        dateRange: '2020Q1:2020Q4',
+        frequency: 'quarter',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(matchingQuarter.data.map((d) => d.date)).toEqual([
+      '2020Q4',
+      '2020Q3',
+      '2020Q2',
+      '2020Q1',
+    ]);
+
+    const beforeSameForm = requestedPaths().length;
+    const sameFormSingleton = await service.getData(
       {
         sourceId: '20',
         indicatorId: 'DP.DOD.DECD.CR.BC.CD',
@@ -1886,8 +1924,34 @@ describe('WorldBankApiService.getData — source-scoped path', () => {
       },
       createMockContext(),
     );
-    expect(overlap.data.map((d) => d.date)).toEqual(['2020Q4', '2020Q3', '2020Q2', '2020Q1']);
+    expect(sameFormSingleton).toMatchObject({ data: [], total: 0, periodForms: ['quarter'] });
+    expect(
+      requestedPaths()
+        .slice(beforeSameForm)
+        .filter((p) => p.includes('/series/')),
+    ).toEqual([]);
 
+    const beforeSameFormRange = requestedPaths().length;
+    const sameFormRange = await service.getData(
+      {
+        sourceId: '20',
+        indicatorId: 'DP.DOD.DECD.CR.BC.CD',
+        countries: ['CHL'],
+        dateRange: '2020:2021',
+        frequency: 'year',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(sameFormRange).toMatchObject({ data: [], total: 0, periodForms: ['quarter'] });
+    expect(
+      requestedPaths()
+        .slice(beforeSameFormRange)
+        .filter((p) => p.includes('/series/')),
+    ).toEqual([]);
+
+    const beforeFiner = requestedPaths().length;
     const stricter = await service.getData(
       {
         sourceId: '20',
@@ -1901,6 +1965,11 @@ describe('WorldBankApiService.getData — source-scoped path', () => {
       createMockContext(),
     );
     expect(stricter).toMatchObject({ data: [], total: 0, periodForms: ['quarter'] });
+    expect(
+      requestedPaths()
+        .slice(beforeFiner)
+        .filter((p) => p.includes('/series/')),
+    ).toEqual([]);
   });
 
   it('classifies source-defined aggregates on source-scoped reads across sources 15, 27, and 57 while keeping controls false', async () => {
@@ -2253,5 +2322,328 @@ describe('WorldBankApiService.getData — source-scoped path', () => {
     );
     expect(result.uncoveredCountries).toEqual(['WLD']);
     expect(result.missingCountries).toEqual(['in']);
+  });
+
+  // ─── Canonical missing/uncovered-economy deduplication (#124) ─────────────
+
+  it('preserves distinct opaque 4+ char source-only codes and distinct uncovered economies', async () => {
+    route({
+      '/v2/source/63': [
+        { page: 1, pages: 1, per_page: 50, total: 1 },
+        [{ id: '63', name: 'Human Capital Index' }],
+      ],
+      '/v2/source/63/indicator/HD.HCI.OVRL': catalog([
+        'HD.HCI.OVRL',
+        'Human Capital Index (HCI) (scale 0-1)',
+        '63',
+        'Human Capital Index',
+      ]),
+      '/v2/sources/63/concepts': concepts('63', 'Human Capital Index', [
+        'Country',
+        'Series',
+        'Time',
+      ]),
+      '/v2/sources/63/country': listing('63', 'country', [
+        ['BCEAO', 'West African Monetary Union'],
+        ['BEAC', 'Central African Monetary Union'],
+        ['USA', 'United States'],
+      ]),
+      '/v2/sources/63/time': listing('63', 'time', [['YR2020', '2020']]),
+      '/v2/country': [
+        { page: 1, pages: 1, per_page: '10000', total: 3 },
+        [
+          {
+            id: 'USA',
+            iso2Code: 'US',
+            name: 'United States',
+            region: { id: 'NAC', value: 'North America' },
+            incomeLevel: { id: 'HIC', value: 'High income' },
+          },
+          {
+            id: 'WLD',
+            iso2Code: '1W',
+            name: 'World',
+            region: { id: 'NA', value: 'Aggregates' },
+            incomeLevel: { id: 'NA', value: 'Aggregates' },
+          },
+          {
+            id: 'HIC',
+            iso2Code: 'XD',
+            name: 'High income',
+            region: { id: 'NA', value: 'Aggregates' },
+            incomeLevel: { id: 'NA', value: 'Aggregates' },
+          },
+        ],
+      ],
+      '/v2/sources/63/country/BCEAO%3BBEAC/series/HD.HCI.OVRL': data('63', []),
+    });
+
+    const result = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['BCEAO', 'BEAC', 'WLD', 'HIC'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(result.uncoveredCountries).toEqual(['WLD', 'HIC']);
+    expect(result.missingCountries).toEqual(['BCEAO', 'BEAC']);
+  });
+
+  it('deduplicates uncoveredCountries, missingCountries, missingLatestCodes, and multi-indicator missingByIndicator by canonical economy', async () => {
+    const countryListing = [
+      { page: 1, pages: 1, per_page: '10000', total: 4 },
+      [
+        {
+          id: 'USA',
+          iso2Code: 'US',
+          name: 'United States',
+          region: { id: 'NAC', value: 'North America' },
+          incomeLevel: { id: 'HIC', value: 'High income' },
+        },
+        {
+          id: 'IND',
+          iso2Code: 'IN',
+          name: 'India',
+          region: { id: 'SAS', value: 'South Asia' },
+          incomeLevel: { id: 'LMC', value: 'Lower middle income' },
+        },
+        {
+          id: 'WLD',
+          iso2Code: '1W',
+          name: 'World',
+          region: { id: 'NA', value: 'Aggregates' },
+          incomeLevel: { id: 'NA', value: 'Aggregates' },
+        },
+        {
+          id: 'HIC',
+          iso2Code: 'XD',
+          name: 'High income',
+          region: { id: 'NA', value: 'Aggregates' },
+          incomeLevel: { id: 'NA', value: 'Aggregates' },
+        },
+      ],
+    ];
+
+    route({
+      '/v2/source/63': [
+        { page: 1, pages: 1, per_page: 50, total: 1 },
+        [{ id: '63', name: 'Human Capital Index' }],
+      ],
+      '/v2/source/63/indicator/HD.HCI.OVRL': catalog([
+        'HD.HCI.OVRL',
+        'Human Capital Index (HCI) (scale 0-1)',
+        '63',
+        'Human Capital Index',
+      ]),
+      '/v2/sources/63/concepts': concepts('63', 'Human Capital Index', [
+        'Country',
+        'Series',
+        'Time',
+      ]),
+      '/v2/sources/63/series': listing('63', 'series', [
+        ['HD.HCI.OVRL', 'Human Capital Index'],
+        ['HD.HCI.HLTH', 'HCI Health'],
+        ['HD.HCI.EYRS', 'Expected Years of School'],
+      ]),
+      '/v2/sources/63/country': listing('63', 'country', [
+        ['USA', 'United States'],
+        ['IND', 'India'],
+        ['BCEAO', 'West African Monetary Union'],
+        ['BEAC', 'Central African Monetary Union'],
+      ]),
+      '/v2/sources/63/time': listing('63', 'time', [['YR2020', '2020']]),
+      '/v2/country': countryListing,
+      '/v2/sources/63/country/USA/series/HD.HCI.OVRL': data('63', []),
+      '/v2/sources/63/country/IND/series/HD.HCI.OVRL': data('63', [
+        { country: ['IND', 'India'], time: 'YR2020', value: null },
+      ]),
+      '/v2/sources/63/country/BCEAO%3BBEAC/series/HD.HCI.OVRL': data('63', []),
+      '/v2/sources/63/country/USA%3BIND/series/HD.HCI.OVRL%3BHD.HCI.HLTH%3BHD.HCI.EYRS': {
+        page: 1,
+        pages: 1,
+        per_page: 10_000,
+        total: 2,
+        source: {
+          id: '63',
+          name: 'Human Capital Index',
+          data: [
+            // IND has a non-null row in OVRL, absent in HLTH, null-only in EYRS; USA absent from all 3.
+            {
+              variable: [
+                { concept: 'Time', id: 'YR2020', value: '2020' },
+                { concept: 'Series', id: 'HD.HCI.OVRL', value: 'Human Capital Index' },
+                { concept: 'Country', id: 'IND', value: 'India' },
+              ],
+              value: 0.49,
+            },
+            {
+              variable: [
+                { concept: 'Time', id: 'YR2020', value: '2020' },
+                { concept: 'Series', id: 'HD.HCI.EYRS', value: 'Expected Years of School' },
+                { concept: 'Country', id: 'IND', value: 'India' },
+              ],
+              value: null,
+            },
+          ],
+        },
+      },
+    });
+
+    // uncoveredCountries: ISO3+ISO2, lowercase ISO2+ISO3, and mixed uncovered + distinct
+    const uncoveredWld = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['WLD', '1W', 'USA'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(uncoveredWld.uncoveredCountries).toEqual(['WLD']);
+    expect(uncoveredWld.missingCountries).toEqual(['USA']);
+
+    const uncoveredLower = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['1w', 'WLD', 'HIC', 'XD'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(uncoveredLower.uncoveredCountries).toEqual(['1w', 'HIC']);
+
+    // Covered missingCountries across ISO2/ISO3, casing, name-resolved, and opaque source-only IDs
+    for (const [countries, expected] of [
+      [['US', 'USA'], ['US']],
+      [['USA', 'US'], ['USA']],
+      [['us', 'USA'], ['us']],
+      [['US', 'United States'], ['US']],
+      [['United States', 'US'], ['USA']],
+      [
+        ['BCEAO', 'bceao', 'BEAC'],
+        ['BCEAO', 'BEAC'],
+      ],
+    ] as const) {
+      const res = await service.getData(
+        {
+          sourceId: '63',
+          indicatorId: 'HD.HCI.OVRL',
+          countries: [...countries],
+          dateRange: '2020',
+          page: 1,
+          perPage: 50,
+        },
+        createMockContext(),
+      );
+      expect(res.missingCountries).toEqual(expected);
+    }
+
+    // mrnev missingLatestCodes deduplicates IN;IND to first caller spelling
+    const nullOnly = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['in', 'IND'],
+        mrnev: 1,
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(nullOnly.missingCountries).toBeUndefined();
+    expect(nullOnly.missingLatestCodes).toEqual(['in']);
+
+    // Multi-indicator wholeMissing keyed by canonical economy: USA alias never leaks into missingByIndicator
+    const multi = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL;HD.HCI.HLTH;HD.HCI.EYRS',
+        indicatorIds: ['HD.HCI.OVRL', 'HD.HCI.HLTH', 'HD.HCI.EYRS'],
+        countries: ['US', 'USA', 'in', 'IND', 'WLD', '1W'],
+        mrnev: 1,
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(multi.uncoveredCountries).toEqual(['WLD']);
+    expect(multi.missingCountries).toEqual(['US']);
+    expect(multi.missingLatestCodes).toBeUndefined();
+    expect(multi.missingByIndicator).toEqual([
+      { indicatorId: 'HD.HCI.HLTH', missingCountries: ['in'] },
+      { indicatorId: 'HD.HCI.EYRS', missingLatestCodes: ['in'] },
+    ]);
+  });
+
+  it('deduplicates name-resolved uncovered economies on a source that omits that country', async () => {
+    route({
+      '/v2/source/63': [
+        { page: 1, pages: 1, per_page: 50, total: 1 },
+        [{ id: '63', name: 'Regional Subset' }],
+      ],
+      '/v2/source/63/indicator/HD.HCI.OVRL': catalog([
+        'HD.HCI.OVRL',
+        'Human Capital Index',
+        '63',
+        'Regional Subset',
+      ]),
+      '/v2/sources/63/concepts': concepts('63', 'Regional Subset', ['Country', 'Series', 'Time']),
+      '/v2/sources/63/country': listing('63', 'country', [['IND', 'India']]),
+      '/v2/sources/63/time': listing('63', 'time', [['YR2020', '2020']]),
+      '/v2/country': [
+        { page: 1, pages: 1, per_page: '10000', total: 2 },
+        [
+          {
+            id: 'USA',
+            iso2Code: 'US',
+            name: 'United States',
+            region: { id: 'NAC', value: 'North America' },
+            incomeLevel: { id: 'HIC', value: 'High income' },
+          },
+          {
+            id: 'IND',
+            iso2Code: 'IN',
+            name: 'India',
+            region: { id: 'SAS', value: 'South Asia' },
+            incomeLevel: { id: 'LMC', value: 'Lower middle income' },
+          },
+        ],
+      ],
+    });
+
+    const codeFirst = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['US', 'United States'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(codeFirst.uncoveredCountries).toEqual(['US']);
+
+    const nameFirst = await service.getData(
+      {
+        sourceId: '63',
+        indicatorId: 'HD.HCI.OVRL',
+        countries: ['United States', 'US'],
+        dateRange: '2020',
+        page: 1,
+        perPage: 50,
+      },
+      createMockContext(),
+    );
+    expect(nameFirst.uncoveredCountries).toEqual(['USA']);
   });
 });

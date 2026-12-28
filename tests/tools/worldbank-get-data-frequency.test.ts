@@ -777,6 +777,19 @@ describe('behaviour without frequency', () => {
     expect(dataRequests).toHaveLength(1);
   });
 
+  it('keeps annual overlap for an omitted-frequency month range on an annual-only series', async () => {
+    const { structured } = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2024M01:2024M03',
+    });
+
+    expect(structured.data.map((r) => r.date)).toEqual(['2024']);
+    expect(structured.totalCount).toBe(1);
+    expect(structured.notice).toBeUndefined();
+    expect(dataRequests).toHaveLength(1);
+  });
+
   it('selects mrv among the annual periods of a series that also publishes monthly ones', async () => {
     const { structured } = await call({ indicator_id: 'CPTOTSAXN', countries: 'KE', mrv: 3 });
 
@@ -1136,32 +1149,139 @@ describe('frequency with date_range and input checks', () => {
     expect(dates()).toEqual(['2024M01:2024M03']);
   });
 
-  it('keeps single-form overlap when frequency matches date_range form on a quarterly-only series', async () => {
-    const singleton = await call({
+  it('enforces explicit frequency on same-form date_range singletons and ranges across all single-form series', async () => {
+    // Annual-only WDI + monthly range: drops annual series, emits publishes-no notice, suppresses missingCountries.
+    const wdiMonthRange = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2024M01:2024M03',
+      frequency: 'monthly',
+    });
+    expect(wdiMonthRange.isError).toBeFalsy();
+    expect(wdiMonthRange.structured).toMatchObject({
+      data: [],
+      totalCount: 0,
+      appliedFilters: { dateRange: '2024M01:2024M03', frequency: 'monthly' },
+    });
+    expect(wdiMonthRange.structured.notice).toContain(
+      '"NY.GDP.PCAP.CD" publishes no monthly periods — only annual ones',
+    );
+    expect(wdiMonthRange.structured.notice).not.toContain('No observations returned for KE');
+    expect(wdiMonthRange.text).toContain(
+      '"NY.GDP.PCAP.CD" publishes no monthly periods — only annual ones',
+    );
+    expect(dates()).toEqual(['2024M01:2024M03']);
+
+    // Annual-only WDI + quarterly range.
+    dataRequests = [];
+    const wdiQuarterRange = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2024Q1:2024Q4',
+      frequency: 'quarterly',
+    });
+    expect(wdiQuarterRange.isError).toBeFalsy();
+    expect(wdiQuarterRange.structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(wdiQuarterRange.structured.notice).toContain(
+      '"NY.GDP.PCAP.CD" publishes no quarterly periods — only annual ones',
+    );
+    expect(wdiQuarterRange.structured.notice).not.toContain('No observations returned for KE');
+    expect(wdiQuarterRange.text).toContain(
+      '"NY.GDP.PCAP.CD" publishes no quarterly periods — only annual ones',
+    );
+
+    // Annual-only WDI + monthly singleton: skips date=2024 recovery probe, emits frequency-aware notice.
+    dataRequests = [];
+    const wdiMonthSingleton = await call({
+      indicator_id: 'NY.GDP.PCAP.CD',
+      countries: 'KE',
+      date_range: '2024M01',
+      frequency: 'monthly',
+    });
+    expect(wdiMonthSingleton.isError).toBeFalsy();
+    expect(wdiMonthSingleton.structured).toMatchObject({
+      data: [],
+      totalCount: 0,
+      appliedFilters: { dateRange: '2024M01', frequency: 'monthly' },
+    });
+    expect(dates().every((d) => d === '2024M01')).toBe(true);
+    expect(dates()).not.toContain('2024');
+    expect(wdiMonthSingleton.structured.notice).toContain('2024M01');
+    expect(wdiMonthSingleton.structured.notice).toContain('frequency "monthly"');
+    expect(wdiMonthSingleton.structured.notice).not.toContain('No observations returned for KE');
+    expect(wdiMonthSingleton.text).toContain('frequency "monthly"');
+
+    // Quarterly-only QPSD + annual singleton: skips 2020Q1/2020Q1:2020Q4 recovery probes.
+    dataRequests = [];
+    const qpsdYearSingleton = await call({
       indicator_id: 'DP.DOD.DECD.CR.BC.CD',
       countries: 'CL',
       date_range: '2020',
       frequency: 'annual',
     });
-    expect(singleton.isError).toBeFalsy();
-    expect(singleton.structured.data.map((r) => r.date)).toEqual([
-      '2020Q4',
-      '2020Q3',
-      '2020Q2',
-      '2020Q1',
-    ]);
-    expect(singleton.structured.notice).toBeUndefined();
+    expect(qpsdYearSingleton.isError).toBeFalsy();
+    expect(qpsdYearSingleton.structured).toMatchObject({
+      data: [],
+      totalCount: 0,
+      appliedFilters: { dateRange: '2020', frequency: 'annual' },
+    });
+    expect(dates().every((d) => d === '2020')).toBe(true);
+    expect(dates()).not.toContain('2020Q1');
+    expect(qpsdYearSingleton.structured.notice).toContain('2020');
+    expect(qpsdYearSingleton.structured.notice).toContain('frequency "annual"');
+    expect(qpsdYearSingleton.structured.notice).not.toContain('No observations returned for CL');
+    expect(qpsdYearSingleton.text).toContain('frequency "annual"');
 
+    // Quarterly-only QPSD + annual range: drops quarterly series, emits publishes-no notice.
     dataRequests = [];
-    const span = await call({
+    const qpsdYearRange = await call({
       indicator_id: 'DP.DOD.DECD.CR.BC.CD',
       countries: 'CL',
       date_range: '2019:2021',
       frequency: 'annual',
     });
-    expect(span.isError).toBeFalsy();
-    expect(span.structured.data.map((r) => r.date)).toEqual(quarters(2019, 2021, 4));
-    expect(span.structured.notice).toBeUndefined();
+    expect(qpsdYearRange.isError).toBeFalsy();
+    expect(qpsdYearRange.structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(qpsdYearRange.structured.notice).toContain(
+      '"DP.DOD.DECD.CR.BC.CD" publishes no annual periods — only quarterly ones',
+    );
+    expect(qpsdYearRange.structured.notice).not.toContain('No observations returned for CL');
+    expect(qpsdYearRange.text).toContain(
+      '"DP.DOD.DECD.CR.BC.CD" publishes no annual periods — only quarterly ones',
+    );
+    expect(dates()).toEqual(['2019:2021']);
+
+    // Monthly-only series + quarterly range and annual singleton.
+    dataRequests = [];
+    const monthlyOnlyQuarterRange = await call({
+      indicator_id: 'TEST.MONTHLY.ONLY',
+      countries: 'KE',
+      date_range: '2024Q1:2024Q2',
+      frequency: 'quarterly',
+    });
+    expect(monthlyOnlyQuarterRange.isError).toBeFalsy();
+    expect(monthlyOnlyQuarterRange.structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(monthlyOnlyQuarterRange.structured.notice).toContain(
+      '"TEST.MONTHLY.ONLY" publishes no quarterly periods — only monthly ones',
+    );
+    expect(monthlyOnlyQuarterRange.structured.notice).not.toContain(
+      'No observations returned for KE',
+    );
+
+    dataRequests = [];
+    const monthlyOnlyYearSingleton = await call({
+      indicator_id: 'TEST.MONTHLY.ONLY',
+      countries: 'KE',
+      date_range: '2024',
+      frequency: 'annual',
+    });
+    expect(monthlyOnlyYearSingleton.isError).toBeFalsy();
+    expect(monthlyOnlyYearSingleton.structured).toMatchObject({ data: [], totalCount: 0 });
+    expect(dates().every((d) => d === '2024')).toBe(true);
+    expect(monthlyOnlyYearSingleton.structured.notice).toContain('frequency "annual"');
+    expect(monthlyOnlyYearSingleton.structured.notice).not.toContain(
+      'No observations returned for KE',
+    );
   });
 
   it('rewrites coarser date_range to finer frequency, echoes rewritten dateRange, and names original window', async () => {
@@ -1261,7 +1381,7 @@ describe('frequency with date_range and input checks', () => {
   });
 
   it('reports out-of-coverage date_range + matching frequency as date-range empty, not missing frequency', async () => {
-    const { structured } = await call({
+    const { structured, text } = await call({
       indicator_id: 'NY.GDP.PCAP.CD',
       countries: 'KE',
       date_range: '1850:1900',
@@ -1269,7 +1389,9 @@ describe('frequency with date_range and input checks', () => {
     });
     expect(structured).toMatchObject({ data: [], totalCount: 0 });
     expect(structured.notice).toContain('No observations fall inside date_range "1850:1900"');
+    expect(structured.notice).toContain('No observations returned for KE.');
     expect(structured.notice).not.toContain('may not publish annual');
+    expect(text).toContain('No observations fall inside date_range "1850:1900"');
   });
 
   it.each([
@@ -1323,6 +1445,301 @@ describe('frequency with date_range and input checks', () => {
 
     expect(cells(structured.data)).toEqual(['KEN 2024 260.97']);
     expect(structured.appliedFilters).not.toHaveProperty('frequency');
+  });
+
+  it('prints executable Hop 2 recovery recipes for unsupportedFrequency across every form combination', async () => {
+    const cases: Array<{
+      label: string;
+      args: Record<string, unknown>;
+      expectedSnippet: string;
+      hop2: Record<string, unknown>;
+      expectNonEmpty: boolean;
+    }> = [
+      {
+        label: 'monthly range on annual-only WDI',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2024M01:2024M03',
+          frequency: 'monthly',
+        },
+        expectedSnippet: 'Use date_range "2024" with frequency "annual", or omit frequency.',
+        hop2: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2024',
+          frequency: 'annual',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'monthly range on quarterly-only QPSD',
+        args: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          date_range: '2021M01:2021M06',
+          frequency: 'monthly',
+        },
+        expectedSnippet:
+          'Use date_range "2021Q1:2021Q2" with frequency "quarterly", or omit frequency.',
+        hop2: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          date_range: '2021Q1:2021Q2',
+          frequency: 'quarterly',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'quarterly range on annual-only WDI',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2023Q3:2024Q2',
+          frequency: 'quarterly',
+        },
+        expectedSnippet: 'Use date_range "2023:2024" with frequency "annual", or omit frequency.',
+        hop2: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2023:2024',
+          frequency: 'annual',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'expanded annual->monthly on annual-only WDI',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2024',
+          frequency: 'monthly',
+        },
+        expectedSnippet: 'Use date_range "2024" with frequency "annual", or omit frequency.',
+        hop2: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2024',
+          frequency: 'annual',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'annual range on quarterly-only QPSD (finer target needs no date_range rewrite)',
+        args: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          date_range: '2019:2021',
+          frequency: 'annual',
+        },
+        expectedSnippet: 'Use frequency "quarterly", or omit frequency.',
+        hop2: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          date_range: '2019:2021',
+          frequency: 'quarterly',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'quarterly range on monthly-only series (finer target needs no date_range rewrite)',
+        args: {
+          indicator_id: 'TEST.MONTHLY.ONLY',
+          countries: 'KE',
+          date_range: '2024Q1:2024Q2',
+          frequency: 'quarterly',
+        },
+        expectedSnippet: 'Use frequency "monthly", or omit frequency.',
+        hop2: {
+          indicator_id: 'TEST.MONTHLY.ONLY',
+          countries: 'KE',
+          date_range: '2024Q1:2024Q2',
+          frequency: 'monthly',
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'no-date mrv keeps plain Use frequency',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          frequency: 'monthly',
+          mrv: 1,
+        },
+        expectedSnippet: 'Use frequency "annual", or omit frequency.',
+        hop2: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          frequency: 'annual',
+          mrv: 1,
+        },
+        expectNonEmpty: true,
+      },
+      {
+        label: 'no-date servePage keeps plain Use frequency',
+        args: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          frequency: 'annual',
+        },
+        expectedSnippet: 'Use frequency "quarterly", or omit frequency.',
+        hop2: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          frequency: 'quarterly',
+        },
+        expectNonEmpty: true,
+      },
+    ];
+
+    for (const c of cases) {
+      const hop1 = await call(c.args);
+      expect(hop1.isError, c.label).toBeFalsy();
+      expect(hop1.structured.notice, c.label).toContain(c.expectedSnippet);
+      expect(hop1.text, c.label).toContain(c.expectedSnippet);
+
+      const hop2 = await call(c.hop2);
+      expect(hop2.isError, `${c.label} hop2`).toBeFalsy();
+      if (c.expectNonEmpty)
+        expect(hop2.structured.data.length, `${c.label} hop2 rows`).toBeGreaterThan(0);
+
+      const { frequency: _omitted, ...omitArgs } = c.args;
+      const omitHop = await call(omitArgs);
+      expect(omitHop.isError, `${c.label} omit frequency`).toBeFalsy();
+    }
+  });
+
+  it('prints executable Hop 2 recovery recipes for emptyFrequencyDateWindow across monthly, quarterly, and annual singletons', async () => {
+    const cases: Array<{
+      label: string;
+      args: Record<string, unknown>;
+      expectedSnippet: string;
+      hop2Calls: Array<Record<string, unknown>>;
+    }> = [
+      {
+        label: 'monthly singleton on annual-only WDI',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2024M01',
+          frequency: 'monthly',
+        },
+        expectedSnippet:
+          'Try date_range "2024" with frequency "annual" or date_range "2024Q1" with frequency "quarterly", broaden date_range, or omit frequency.',
+        hop2Calls: [
+          {
+            indicator_id: 'NY.GDP.PCAP.CD',
+            countries: 'KE',
+            date_range: '2024',
+            frequency: 'annual',
+          },
+          {
+            indicator_id: 'NY.GDP.PCAP.CD',
+            countries: 'KE',
+            date_range: '2024Q1',
+            frequency: 'quarterly',
+          },
+        ],
+      },
+      {
+        label: 'quarterly singleton on annual-only WDI',
+        args: {
+          indicator_id: 'NY.GDP.PCAP.CD',
+          countries: 'KE',
+          date_range: '2023Q2',
+          frequency: 'quarterly',
+        },
+        expectedSnippet:
+          'Try date_range "2023" with frequency "annual" or frequency "monthly", broaden date_range, or omit frequency.',
+        hop2Calls: [
+          {
+            indicator_id: 'NY.GDP.PCAP.CD',
+            countries: 'KE',
+            date_range: '2023',
+            frequency: 'annual',
+          },
+          {
+            indicator_id: 'NY.GDP.PCAP.CD',
+            countries: 'KE',
+            date_range: '2023Q2',
+            frequency: 'monthly',
+          },
+        ],
+      },
+      {
+        label: 'annual singleton on quarterly-only QPSD (neither alternative is coarser)',
+        args: {
+          indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+          countries: 'CL',
+          date_range: '2020',
+          frequency: 'annual',
+        },
+        expectedSnippet:
+          'Try frequency "quarterly" or "monthly", broaden date_range, or omit frequency.',
+        hop2Calls: [
+          {
+            indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+            countries: 'CL',
+            date_range: '2020',
+            frequency: 'quarterly',
+          },
+          {
+            indicator_id: 'DP.DOD.DECD.CR.BC.CD',
+            countries: 'CL',
+            date_range: '2020',
+            frequency: 'monthly',
+          },
+        ],
+      },
+    ];
+
+    for (const c of cases) {
+      const hop1 = await call(c.args);
+      expect(hop1.isError, c.label).toBeFalsy();
+      expect(hop1.structured.notice, c.label).toContain(c.expectedSnippet);
+      expect(hop1.text, c.label).toContain(c.expectedSnippet);
+
+      for (const hop2Args of c.hop2Calls) {
+        const hop2 = await call(hop2Args);
+        expect(hop2.isError, `${c.label} hop2 ${JSON.stringify(hop2Args)}`).toBeFalsy();
+      }
+      const { frequency: _omitted, ...omitArgs } = c.args;
+      const omitHop = await call(omitArgs);
+      expect(omitHop.isError, `${c.label} omit frequency`).toBeFalsy();
+    }
+  });
+
+  it('prints executable Hop 2 recovery recipes on all-null sub-annual windows paired with explicit frequency', async () => {
+    const hop1 = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024Q1:2024Q4',
+      frequency: 'quarterly',
+    });
+    expect(hop1.isError).toBeFalsy();
+    expect(hop1.structured.notice).toContain(
+      'date_range "2024M01:2024M12" with frequency "monthly"',
+    );
+    expect(hop1.structured.notice).toContain('date_range "2024" with frequency "annual"');
+    expect(hop1.text).toContain('date_range "2024M01:2024M12" with frequency "monthly"');
+
+    const monthHop = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024M01:2024M12',
+      frequency: 'monthly',
+    });
+    expect(monthHop.isError).toBeFalsy();
+    expect(monthHop.structured.data.some((r) => r.value !== null)).toBe(true);
+
+    const yearHop = await call({
+      indicator_id: 'CPTOTSAXN',
+      countries: 'KE',
+      date_range: '2024',
+      frequency: 'annual',
+    });
+    expect(yearHop.isError).toBeFalsy();
+    expect(cells(yearHop.structured.data)).toEqual(['KEN 2024 260.97']);
   });
 });
 

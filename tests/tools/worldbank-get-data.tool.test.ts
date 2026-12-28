@@ -1794,7 +1794,7 @@ describe('worldbankGetData', () => {
     expect(result.structuredContent).toMatchObject({ appliedFilters: { perPage: 5 } });
   });
 
-  it('passes rewritten dateRange + strictFrequency when frequency is finer than date_range, and rejects coarser pre-request', async () => {
+  it('passes strictFrequency for same-form and finer date_range pairings, omits it without frequency, and rejects coarser pre-request', async () => {
     const getData = servesAsAsked(mockDataResult);
     const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
     vi.mocked(getWorldBankApiService).mockReturnValue({ getData } as never);
@@ -1822,6 +1822,37 @@ describe('worldbankGetData', () => {
     });
 
     getData.mockClear();
+    const sameForm = await runToolContract(
+      worldbankGetData,
+      {
+        indicator_id: 'NY.GDP.MKTP.CD',
+        countries: 'USA',
+        date_range: '2024M01:2024M03',
+        frequency: 'monthly',
+      },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(sameForm.isError).toBeFalsy();
+    expect(getData).toHaveBeenCalledWith(
+      expect.objectContaining({
+        dateRange: '2024M01:2024M03',
+        frequency: 'month',
+        strictFrequency: true,
+      }),
+      expect.anything(),
+    );
+    expect((sameForm.structuredContent as { notice?: string }).notice).toBeUndefined();
+
+    getData.mockClear();
+    const noFrequency = await runToolContract(
+      worldbankGetData,
+      { indicator_id: 'DP.DOD.DECD.CR.BC.CD', countries: 'USA', date_range: '2020' },
+      { context: { errors: worldbankGetData.errors } },
+    );
+    expect(noFrequency.isError).toBeFalsy();
+    expect(getData.mock.calls[0]?.[0]).not.toHaveProperty('strictFrequency');
+
+    getData.mockClear();
     const coarser = await runToolContract(
       worldbankGetData,
       { indicator_id: 'CPTOTSAXN', countries: 'KE', date_range: '2024Q1', frequency: 'annual' },
@@ -1843,6 +1874,72 @@ describe('worldbankGetData', () => {
       error: { code: JsonRpcErrorCode.ValidationError, data: { reason: 'reversed_date_range' } },
     });
     expect(getData).not.toHaveBeenCalled();
+  });
+
+  it('names all queried indicators with plural wording in multi-ID unsupported-frequency notices and suppresses missingCountries', async () => {
+    const getData = servesAsAsked({
+      ...mockDataResult,
+      data: [],
+      indicator: { id: 'NY.GDP.MKTP.CD', name: 'GDP (current US$)' },
+      indicators: [
+        { id: 'NY.GDP.MKTP.CD', name: 'GDP (current US$)' },
+        { id: 'SP.POP.TOTL', name: 'Population, total' },
+      ],
+      total: 0,
+      page: 1,
+      pages: 1,
+      nullCount: 0,
+      periodForms: ['year'],
+      missingCountries: ['USA'],
+    });
+    const { getWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
+    vi.mocked(getWorldBankApiService).mockReturnValue({ getData } as never);
+    const { worldbankGetData } = await import(
+      '@/mcp-server/tools/definitions/worldbank-get-data.tool.js'
+    );
+
+    const res = await runToolContract(worldbankGetData, {
+      indicator_id: 'NY.GDP.MKTP.CD;SP.POP.TOTL',
+      countries: 'USA',
+      date_range: '2024M01:2024M03',
+      frequency: 'monthly',
+    });
+    expect(res.isError).toBeFalsy();
+    const notice = (res.structuredContent as { notice?: string }).notice;
+    expect(notice).toBe(
+      '"NY.GDP.MKTP.CD", "SP.POP.TOTL" publish no monthly periods — only annual ones — so frequency "monthly" has nothing to return. Use date_range "2024" with frequency "annual", or omit frequency.',
+    );
+    const text = res.content.map((b) => ('text' in b ? b.text : '')).join('\n');
+    expect(text).toContain(
+      '"NY.GDP.MKTP.CD", "SP.POP.TOTL" publish no monthly periods — only annual ones',
+    );
+    expect(text).not.toContain('No observations returned for USA');
+
+    // Single-ID control preserves singular wording.
+    vi.mocked(getWorldBankApiService).mockReturnValue({
+      getData: servesAsAsked({
+        ...mockDataResult,
+        data: [],
+        indicator: { id: 'NY.GDP.MKTP.CD', name: 'GDP (current US$)' },
+        indicators: [{ id: 'NY.GDP.MKTP.CD', name: 'GDP (current US$)' }],
+        total: 0,
+        page: 1,
+        pages: 1,
+        nullCount: 0,
+        periodForms: ['year'],
+        missingCountries: ['USA'],
+      }),
+    } as never);
+    const single = await runToolContract(worldbankGetData, {
+      indicator_id: 'NY.GDP.MKTP.CD',
+      countries: 'USA',
+      date_range: '2024M01:2024M03',
+      frequency: 'monthly',
+    });
+    expect(single.isError).toBeFalsy();
+    expect((single.structuredContent as { notice?: string }).notice).toBe(
+      '"NY.GDP.MKTP.CD" publishes no monthly periods — only annual ones — so frequency "monthly" has nothing to return. Use date_range "2024" with frequency "annual", or omit frequency.',
+    );
   });
 
   it('documents source-scoped obsStatus omission in obsStatus output schema and aligns tool description', async () => {
