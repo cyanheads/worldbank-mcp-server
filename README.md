@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.7.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/worldbank-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/worldbank-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.7.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/worldbank-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/worldbank-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -83,7 +83,7 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 
 ### `worldbank_get_country` <sub>tool</sub>
 
-- Accepts one ISO2 (`US`), ISO3 (`USA`), or World Bank aggregate code (`EAS`, `HIC`, `WLD`) — `all` or a list is rejected as `multiple_countries`
+- Accepts one ISO2 (`US`), ISO3 (`USA`), or World Bank aggregate code (`EAS`, `HIC`, `WLD`) via `country_code` (or its `country` alias) — `all` or a list is rejected as `multiple_countries`
 - Returns region, income level, lending type, capital, and coordinates
 - Typed `country_not_found` error with a recovery hint pointing to `worldbank_list_countries`
 
@@ -110,9 +110,9 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 
 - `indicator_id` accepts 1–60 unique indicator IDs from one common source (single ID, comma/semicolon/pipe string, or array; case-insensitively deduplicated); responses always return `indicators` (keeping `indicator` as the first) and add `data[].indicatorId` when querying more than one ID. Multi-indicator calls on `Version`-dimension sources (e.g. source `57`) require `dimension_value`
 - `countries` as ISO2, ISO3, aggregate codes, `WLD`, `all` alone, or country names — compact official names (`Vietnam` → `VNM`) and everyday aliases (`South Korea` → `KOR`, `UK` → `GBR`) resolve with a notice, the 14 official comma-containing names (`Korea, Rep.`, `Congo, Dem. Rep.`) stay intact during comma splitting, and unresolved names fail as `country_not_found` with candidate matches
-- At most one of `date_range` (a year, quarter, or month, or a range of one type), `mrv` (the latest N periods across the countries), or `mrnev` (each country's own latest N non-empty values); `frequency` (`annual`, `quarterly`, `monthly`) pairs with `mrv`, `mrnev`, alone, or a matching/coarser `date_range` (expanding the span with a notice and keeping only rows at `frequency`, while a coarser `frequency` than `date_range` fails as `invalid_params`); up to 4,000 observations per page
+- At most one of `date_range` (a year, quarter, or month, or a range of one type), `mrv` (the latest N periods across the countries), or `mrnev` (each country's own latest N non-empty values); `frequency` (`annual`, `quarterly`, `monthly`) pairs with `mrv`, `mrnev`, alone, or a matching/coarser `date_range` (keeping only rows at `frequency`, expanding coarser spans with a notice, while a coarser `frequency` than `date_range` fails as `invalid_params`); up to 4,000 observations per page
 - Rows carry both country codes, `isAggregate`, and `value: null` for a missing cell, with `nullCount` per page and `lastUpdated`, the source's data vintage. Suspect standard-endpoint reads for `date_range`, `mrv`, and `mrnev` are retried once. If a required read remains inconsistent, the call returns `upstream_inconsistent`.
-- `country` and `country_codes` are aliases for `countries`, `indicator` for `indicator_id`, and `date` for `date_range`. A one-period window can overlap observations at another frequency via bounded alternate-form probing; if that check fails, the confirmed empty page carries a notice. Missing requested economies are named in caller spelling across all modes (including multi-page no-date reads via cached source listings, and `mrnev` distinguishing all-null codes from codes with no rows or unresolved lookups).
+- `country` and `country_codes` are aliases for `countries`, `indicator` for `indicator_id`, and `date` for `date_range`. A one-period window can overlap observations at another frequency via bounded alternate-form probing; if that check fails, the confirmed empty page carries a notice. Missing requested economies are named in caller spelling, deduplicated by economy across all modes (including multi-page no-date reads via cached source listings, and `mrnev` distinguishing all-null codes from codes with no rows or unresolved lookups).
 - Indicators the standard endpoint doesn't serve (WDI Database Archives, PEFA, ICP, GDLD, International Debt Statistics: DSSI, Food Prices for Nutrition) come from their own dataset on single-ID calls, disclosed in `sourceScoped` with the release, classification, sector, or counterpart area applied (`dimension_value`, by id or label). Source-scoped reads omit `obsStatus` (forecasts are unmarked; omit `source_id` where the standard endpoint serves the source to see `"F"`), and only archive sources (`57`, `93`) carry the `"archived or superseded"` provenance note
 - `source_id` selects a dataset explicitly; discover its entity IDs with the same source on `worldbank_list_countries`. Source-only entities retain their opaque `countryCode` and an empty `countryIso3`; `sourceId` names the serving dataset when known. Globally valid codes absent from an explicit source are dropped and named in the notice (making zero data reads when all are uncovered), while unknown codes fail as `country_not_found`; unknown or unsupported sources fail as `source_not_found` / `source_not_queryable`
 
@@ -231,7 +231,7 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `WORLDBANK_API_BASE_URL` | World Bank Indicators API base URL override | `https://api.worldbank.org/v2` |
 | `WORLDBANK_PIP_BASE_URL` | Poverty and Inequality Platform API base URL override | `https://api.worldbank.org/pip/v1` |
 | `WORLDBANK_PROJECTS_BASE_URL` | Projects API base URL override | `https://search.worldbank.org/api/v3` |
-| `WORLDBANK_DOCUMENTS_BASE_URL` | Documents & Reports (WDS) API base URL override | `https://search.worldbank.org/api/v2` |
+| `WORLDBANK_DOCUMENTS_BASE_URL` | Documents & Reports (WDS) API base URL override | `https://search.worldbank.org/api/v3` |
 | `WORLDBANK_DEFAULT_PER_PAGE` | Positive-integer default page size for list/search/data operations; every paged tool clamps it to its page maximum | `50` |
 | `WORLDBANK_CLAMP_LIMITS` | Serve a `per_page` above a tool's page maximum at that maximum, with a notice; `false` advertises each maximum in the input schema and rejects a larger `per_page` (a server default above a maximum is still served at it) | `true` |
 | `WORLDBANK_CATALOG_CACHE_TTL_MS` | Lifetime of the in-process reference caches — the indicator catalog behind keyword-only search, the country index behind `isAggregate`, source-scoped country codes, and poverty ISO2 codes, each source-scoped dataset's concept/country/period/dimension listings, and PIP's versions listing behind `ppp_version`, regions table behind aggregate codes, and economy list behind model-estimate-only economies; `0` disables them all. Completed PIP poverty responses are held separately, 5 minutes and at most 8, whatever this is set to | `3600000` |
@@ -248,7 +248,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
