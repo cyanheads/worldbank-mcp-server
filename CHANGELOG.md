@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.1](changelog/0.7.x/0.7.1.md) — 2026-12-28
+
+Enforce explicit frequency and canonical missing-economy deduplication in worldbank_get_data, switch default WDS documents endpoint to v3, add country alias on worldbank_get_country, and adopt mcp-ts-core 0.13.29 and Bun 1.5.0.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-23
 
 Add worldbank_get_project_documents, multi-indicator data reads, country name resolution, expanded indicator and project metadata, opt-in usage reports, and coverage and query fixes.
