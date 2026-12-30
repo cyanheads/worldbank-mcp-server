@@ -1,6 +1,6 @@
 # worldbank-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 03:40:13
+Generated on: 2026-12-30 04:14:15
 
 ```text
 worldbank-mcp-server/
@@ -31,6 +31,7 @@ worldbank-mcp-server/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
+│   ├── 0.8.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

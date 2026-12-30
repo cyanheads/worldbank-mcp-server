@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/worldbank-mcp-server",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "mcpName": "io.github.cyanheads/worldbank-mcp-server",
   "description": "Query 29,500+ World Bank indicator records, poverty, lending, procurement, documents and commodity prices via MCP. STDIO or Streamable HTTP.",
   "type": "module",
