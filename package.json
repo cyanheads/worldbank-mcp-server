@@ -2,7 +2,7 @@
   "name": "@cyanheads/worldbank-mcp-server",
   "version": "0.7.1",
   "mcpName": "io.github.cyanheads/worldbank-mcp-server",
-  "description": "Query 29,500+ World Bank development indicators for 200+ countries across 60+ years via MCP. STDIO or Streamable HTTP.",
+  "description": "Query 29,500+ World Bank indicator records, poverty, lending, procurement, documents and commodity prices via MCP. STDIO or Streamable HTTP.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -89,6 +89,8 @@
   },
   "dependencies": {
     "@cyanheads/mcp-ts-core": "^0.13.29",
+    "hucre": "^1.4.0",
+    "parse5": "^8.1.1",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
   },
