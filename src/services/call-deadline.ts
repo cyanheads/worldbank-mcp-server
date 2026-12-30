@@ -56,6 +56,18 @@ const UPSTREAMS = {
     name: 'World Bank Documents & Reports API',
     hint: DOCUMENTS_TIMEOUT_HINT,
   },
+  finances: {
+    name: 'World Bank Finances One API',
+    hint: 'Retry shortly or request a smaller page of financial records.',
+  },
+  procurement: {
+    name: 'World Bank procurement notices API',
+    hint: 'Retry shortly or narrow the notice search.',
+  },
+  workbooks: {
+    name: 'World Bank workbook service',
+    hint: 'Retry shortly to load the published workbook.',
+  },
 } as const;
 
 /** An upstream a call's deadline can expire on. */
