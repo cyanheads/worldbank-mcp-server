@@ -1,6 +1,6 @@
 # worldbank-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 18:49:23
+Generated on: 2026-12-30 03:40:13
 
 ```text
 worldbank-mcp-server/
@@ -157,41 +157,66 @@ worldbank-mcp-server/
 │   │   │       └── worldbank-indicator.resource.ts
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── worldbank-get-commodity-prices.tool.ts
 │   │       │   ├── worldbank-get-country.tool.ts
 │   │       │   ├── worldbank-get-data.tool.ts
+│   │       │   ├── worldbank-get-document-text.tool.ts
 │   │       │   ├── worldbank-get-indicator.tool.ts
 │   │       │   ├── worldbank-get-poverty.tool.ts
 │   │       │   ├── worldbank-get-project-documents.tool.ts
 │   │       │   ├── worldbank-list-countries.tool.ts
 │   │       │   ├── worldbank-list-sources.tool.ts
 │   │       │   ├── worldbank-list-topics.tool.ts
+│   │       │   ├── worldbank-search-contract-awards.tool.ts
+│   │       │   ├── worldbank-search-documents.tool.ts
 │   │       │   ├── worldbank-search-indicators.tool.ts
+│   │       │   ├── worldbank-search-procurement-notices.tool.ts
 │   │       │   └── worldbank-search-projects.tool.ts
+│   │       ├── document-row.ts
 │   │       ├── page-past-end-notice.ts
 │   │       ├── page-size-reduced-notice.ts
-│   │       └── per-page.ts
+│   │       ├── per-page.ts
+│   │       └── render-applied-filters.ts
 │   ├── services/
 │   │   ├── documents/
+│   │   │   ├── document-text.ts
 │   │   │   ├── documents-service.ts
+│   │   │   ├── search-filters.ts
 │   │   │   └── types.ts
+│   │   ├── finances/
+│   │   │   ├── contract-awards.ts
+│   │   │   ├── finances-one.ts
+│   │   │   └── project-loans.ts
 │   │   ├── pip/
 │   │   │   ├── pip-service.ts
 │   │   │   └── types.ts
+│   │   ├── procurement/
+│   │   │   └── procurement-notices.ts
 │   │   ├── projects/
 │   │   │   ├── normalize-sector-names.ts
 │   │   │   ├── portfolio-country-codes.ts
 │   │   │   ├── projects-service.ts
+│   │   │   ├── resolve-portfolio-countries.ts
+│   │   │   ├── search-query.ts
 │   │   │   └── types.ts
+│   │   ├── workbooks/
+│   │   │   ├── commodity-prices.ts
+│   │   │   └── workbook.ts
 │   │   ├── worldbank/
+│   │   │   ├── classification-filters.ts
+│   │   │   ├── classification-history.ts
 │   │   │   ├── country-aliases.ts
 │   │   │   ├── identifiers.ts
+│   │   │   ├── indicator-spelling.ts
 │   │   │   ├── latest-values.ts
 │   │   │   ├── periods.ts
+│   │   │   ├── resolve-country-names.ts
 │   │   │   ├── source-scoped.ts
 │   │   │   ├── types.ts
 │   │   │   └── worldbank-service.ts
 │   │   ├── call-deadline.ts
 │   │   ├── plain-prose.ts
+│   │   ├── project-ids.ts
 │   │   ├── response-budget.ts
 │   │   └── shared-load.ts
 │   └── index.ts
@@ -224,8 +249,11 @@ worldbank-mcp-server/
 │   │   │   │   ├── ratings-and-costs.json
 │   │   │   │   ├── social-union.json
 │   │   │   │   └── theme-lists.json
+│   │   │   ├── project-details.test.ts
 │   │   │   ├── projects-service-http.test.ts
 │   │   │   └── projects-service.test.ts
+│   │   ├── workbooks/
+│   │   │   └── workbook.test.ts
 │   │   ├── worldbank/
 │   │   │   ├── latest-values.test.ts
 │   │   │   ├── source-scoped-data.test.ts
@@ -235,12 +263,15 @@ worldbank-mcp-server/
 │   │   └── plain-prose.test.ts
 │   ├── tools/
 │   │   ├── catalog-markdown.test.ts
+│   │   ├── country-inputs.test.ts
 │   │   ├── domain-markdown.test.ts
 │   │   ├── error-severity.test.ts
 │   │   ├── page-size-input.test.ts
 │   │   ├── page-size-reduced-notice.test.ts
 │   │   ├── service-errors-on-the-wire.test.ts
 │   │   ├── tools-list-prose.test.ts
+│   │   ├── worldbank-country-classifications.test.ts
+│   │   ├── worldbank-documents.integration.test.ts
 │   │   ├── worldbank-get-country.tool.test.ts
 │   │   ├── worldbank-get-data-countries.test.ts
 │   │   ├── worldbank-get-data-frequency.test.ts
@@ -256,10 +287,14 @@ worldbank-mcp-server/
 │   │   ├── worldbank-list-countries.tool.test.ts
 │   │   ├── worldbank-list-sources.tool.test.ts
 │   │   ├── worldbank-list-topics.tool.test.ts
+│   │   ├── worldbank-search-contract-awards.tool.test.ts
 │   │   ├── worldbank-search-indicators.tool.test.ts
+│   │   ├── worldbank-search-procurement-notices.tool.test.ts
 │   │   ├── worldbank-search-projects-countries.test.ts
 │   │   ├── worldbank-search-projects.tool.test.ts
-│   │   └── worldbank-source-wire.test.ts
+│   │   ├── worldbank-source-wire.test.ts
+│   │   ├── worldbank-statistics-wire.test.ts
+│   │   └── worldbank-workbooks.test.ts
 │   └── index-setup.test.ts
 ├── .dockerignore
 ├── .env.example

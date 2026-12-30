@@ -1,7 +1,7 @@
 <div align="center">
   <h1>@cyanheads/worldbank-mcp-server</h1>
-  <p><b>Query 29,500+ World Bank development indicators for 200+ countries across 60+ years via MCP. STDIO or Streamable HTTP.</b>
-  <div>10 Tools • 2 Metadata Resources • 1 Skill</div>
+  <p><b>Query 29,500+ World Bank indicator records, poverty, lending, procurement, documents and commodity prices via MCP. STDIO or Streamable HTTP.</b>
+  <div>15 Tools • 2 Metadata Resources • 1 Skill</div>
   </p>
 </div>
 
@@ -29,22 +29,27 @@
 
 ## Overview
 
-World Bank Open Data: 29,500+ development indicators, poverty and inequality estimates, the Bank's lending projects, and disclosed project documents. Search indicators, query country and source-specific time series, pull poverty metrics, search active and historical projects, and list disclosed project documents. No API key required. The published `worldbank-guide` skill (`skill://worldbank-guide/SKILL.md`) covers dataset selection, comparable observations, source-specific identifiers, lending totals, and project documents.
+Compare development indicators, historical country classifications, poverty estimates and monthly commodity prices. Follow World Bank projects from approval to disbursement, read reports, and find tenders and contract awards. No API key required. The `worldbank-guide` skill (`skill://worldbank-guide/SKILL.md`) covers dataset selection, identifiers, comparisons and lending totals.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
-| `worldbank_list_topics` | List all 21 World Bank thematic topics with descriptions |
-| `worldbank_list_sources` | List 70+ World Bank data sources (datasets) with pagination |
-| `worldbank_list_countries` | List countries and aggregates with global metadata, or discover a selected source's own entity IDs, by name or code with `filter` |
-| `worldbank_get_country` | Fetch full metadata for a specific country or aggregate by ISO2, ISO3, or aggregate code |
-| `worldbank_search_indicators` | Search the 29,500+ indicator catalog by keyword, topic, or source |
+| `worldbank_list_topics` | List all World Bank thematic topics with descriptions |
+| `worldbank_list_sources` | List World Bank data sources (datasets) with pagination |
+| `worldbank_list_countries` | List countries by current or fiscal-year classification, or discover a dataset’s own entity IDs |
+| `worldbank_get_country` | Look up a country or aggregate, with optional classification history |
+| `worldbank_search_indicators` | Search indicators by keyword, topic or source |
 | `worldbank_get_indicator` | Fetch complete metadata for a single indicator: name, description, unit, aggregation method, periodicity, reference period, license, source, topics, and optional methodology/limitations |
 | `worldbank_get_data` | Query 1–60 indicators from one source for one or more countries across a time range, the most recent N periods, or each country's latest N non-empty values, annually, quarterly, or monthly |
 | `worldbank_get_poverty` | Poverty headcount, gap, and severity at any poverty line for economies and PIP's regional, income-group, lending-group, and fragility-group aggregates, plus the Gini coefficient and decile shares, from the Poverty and Inequality Platform |
-| `worldbank_search_projects` | Search the World Bank lending portfolio by text, country, region, sector and theme names, status, financing window, risk rating, parent project, and board approval date |
+| `worldbank_get_commodity_prices` | Read monthly Pink Sheet prices, units and series notes |
+| `worldbank_search_projects` | Find lending operations by ID, text, geography, sector, theme, status, financing window, risk, parent or approval date. Inspect ratings, financiers, results and loan balances |
 | `worldbank_get_project_documents` | List disclosed project documents (restructuring papers, ISRs, appraisals, procurement plans) for 1–100 project IDs, newest first |
+| `worldbank_search_documents` | Search Documents & Reports across projects, country strategies and research papers |
+| `worldbank_get_document_text` | Read or search the published plain text of a document by ID |
+| `worldbank_search_procurement_notices` | Find tenders by deadline or browse a project’s procurement history |
+| `worldbank_search_contract_awards` | Find suppliers and amounts for Investment Project Financing contracts since FY2020 |
 
 ### Resources
 
@@ -52,20 +57,20 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 |:---|:---|
 | `worldbank://indicator/{indicatorId}` | Indicator metadata by ID — name, description, unit, aggregation method, periodicity, reference period, license, source, and topics |
 | `worldbank://country/{countryCode}` | Country metadata by ISO2, ISO3, or aggregate code — region, income level, capital, coordinates |
-| `skill://worldbank-guide/SKILL.md` | Research guide for dataset selection, source-specific identifiers, comparisons, lending totals, and project documents |
+| `skill://worldbank-guide/SKILL.md` | Research workflows, identifier sources and checks on coverage and comparability |
 
 ## Capability reference
 
 ### `worldbank_list_topics` <sub>tool</sub>
 
-- No input required — returns the complete fixed taxonomy of 21 thematic topics
+- No input required — returns the thematic topics with descriptions
 - Topic IDs (e.g. `1` Agriculture, `3` Economy & Growth) feed `topic_id` on `worldbank_search_indicators`
 
 ---
 
 ### `worldbank_list_sources` <sub>tool</sub>
 
-- Paginated list of the 70+ World Bank data sources (datasets); up to 100 per page, which holds them all
+- Paginated list of datasets, up to 100 per page
 - Each entry carries ID, name, short code, last-updated date, and data/metadata availability
 - Source IDs (e.g. `2` for World Development Indicators) feed `source_id` on `worldbank_search_indicators`, `worldbank_list_countries`, and `worldbank_get_data`
 
@@ -73,33 +78,34 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 
 ### `worldbank_list_countries` <sub>tool</sub>
 
-- Filters by region code (`EAS`, `SSF`, … plus membership groupings such as `AFE`, `EUU`, `LDC`), income level (`LIC`, `LMC`, `UMC`, `HIC`), and lending type (`IDX`, `IBD`, `IDB`, `LNX`), combined by AND; up to 300 per page
+- Combine `region`, `income_level` and `lending_type` (`IDX`, `IBD`, `IDB`, `LNX`) by AND. Region and income accept codes, full names and semicolon lists (`Sub-Saharan Africa`, `AFE`, `EUU`, `LDC`, `low;LMC`), up to 300 rows per page
 - Returns ISO codes, region, income level, lending type, capital, and coordinates; an invalid region or income code is a typed `invalid_filter` error
-- Individual countries only by default — `include_aggregates=true` adds regional, income-group, and world aggregates, flagged `isAggregate`
-- `filter` on both listings matches every word against each entry's id and name, NFKD-folded to ignore case, diacritics, subscripts/superscripts, punctuation, and word order, plus compact country names (`Vietnam`) and everyday aliases (`South Korea` → `KOR`, `UK` → `GBR`) (`source_id=50` with `Kenya` returns Kenya and its provinces); totals and pages count matches
-- With `source_id`, returns that dataset's canonical entities as `id`, `name`, and `sourceId`, including subnational IDs; `filter` works there too. Global classification filters and `include_aggregates=true` fail as `unsupported_source_filter`; the default false does not discard source entities
+- `include_aggregates=true` adds regional, income-group and world aggregates to the current listing, flagged `isAggregate`
+- `fiscal_year` selects historical income, lending and `fragile` status for workbook economies only. Geographic metadata and region filters stay current. Blank lending with a reported income category counts as `LNX` from FY2001 in this listing. An uncovered year fails as `invalid_fiscal_year`
+- `filter` matches every word against each entry's id and name, NFKD-folded to ignore case, diacritics, subscripts/superscripts, punctuation, and word order, plus compact country names (`Vietnam`) and everyday aliases (`South Korea` → `KOR`, `UK` → `GBR`) (`source_id=50` with `Kenya` returns Kenya and its provinces); totals and pages count matches
+- With `source_id`, returns that dataset's canonical entities as `id`, `name`, and `sourceId`, including subnational IDs; `filter` works there too. `fiscal_year`, global classification filters and `include_aggregates=true` fail as `unsupported_source_filter`; the default false does not discard source entities
 
 ---
 
 ### `worldbank_get_country` <sub>tool</sub>
 
-- Accepts one ISO2 (`US`), ISO3 (`USA`), or World Bank aggregate code (`EAS`, `HIC`, `WLD`) via `country_code` (or its `country` alias) — `all` or a list is rejected as `multiple_countries`
-- Returns region, income level, lending type, capital, and coordinates
+- `country_code` (alias `country`) takes one economy name, ISO2 (`US`), ISO3 (`USA`) or aggregate code (`EAS`, `HIC`, `WLD`). Lists are invalid and `all` fails as `multiple_countries`
+- Returns current metadata. `include_history` adds `classificationHistory` spans of identical income, lending and fragility status by fiscal year ending in June. Blanks remain null. Lending records from the 1990s are under review and the fragility definition narrows in FY2027. For an economy found only in the historical workbook, pass its ID (for example `TWN`) with `include_history` to read its spans. Current metadata fields are null.
 - Typed `country_not_found` error with a recovery hint pointing to `worldbank_list_countries`
 
 ---
 
 ### `worldbank_search_indicators` <sub>tool</sub>
 
-- At least one of `query`, `topic_id`, or `source_id`; every keyword term must match the indicator ID, name, or description, in any order, with NFKD and combining-mark folding on query and catalog text (`CO₂`/`CO2`, `PM₂.₅`/`PM2.5`, `km²`/`km2`, diacritics); up to 3000 per page
+- At least one of `query`, `topic_id`, or `source_id`; every keyword term must match the indicator ID, name, or description, in any order, with NFKD and combining-mark folding on query and catalog text (`CO₂`/`CO2`, `PM₂.₅`/`PM2.5`, `km²`/`km2`, diacritics) and selected British/American spelling pairs (`labour`/`labor`, `enrolment`/`enrollment`) in matching and ranking, up to 3000 per page
 - Ranked exact ID/name matches first, then names starting with the phrase, then looser matches, then description-only ones; World Development Indicators series lead each tier, a name starting with the phrase and continuing it with `, total` comes first within its source (`Population, total` for `population`; the last word may take a plural `s`), and a series leads its own breakdowns (`SP.DYN.LE00.IN` ahead of `SP.DYN.LE00.FE.IN`)
-- Each indicator ID appears once, with the first 150 characters of its description; `worldbank_get_indicator` returns the whole. Indicator, source, and topic names are trimmed, so a name reads the same on every tool; a search with no matches reports one page
+- Multiple catalog records can share an ID. Keyword results show each ID once, with the first 150 characters of its description; `worldbank_get_indicator` returns the whole. Indicator, source, and topic names are trimmed, so a name reads the same on every tool; a search with no matches reports one page
 
 ---
 
 ### `worldbank_get_indicator` <sub>tool</sub>
 
-- One indicator ID per call, made of letters, digits, `.`, `_`, or `-` — `all`, a list, or any other character is rejected
+- `indicator_id` (alias `indicator`) takes one indicator ID per call, made of letters, digits, `.`, `_`, or `-` — `all`, a list, or any other character is rejected
 - Returns description, `unit`, `aggregationMethod`, `periodicity`, `referencePeriod`, `license`, source dataset, source organization, and topics; HTML line breaks in the description are preserved, other markup is stripped. Enriches the catalog record via a per-call 5 s series metadata fetch (XML id `160` reads as unpublished without notice; failures degrade to catalog defaults with a notice)
 - `include_methodology` (default `false`) adds plain-text `methodology`, `limitations`, and `otherNotes`
 - Typed `indicator_not_found` error pointing to `worldbank_search_indicators`
@@ -109,18 +115,19 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 ### `worldbank_get_data` <sub>tool</sub>
 
 - `indicator_id` accepts 1–60 unique indicator IDs from one common source (single ID, comma/semicolon/pipe string, or array; case-insensitively deduplicated); responses always return `indicators` (keeping `indicator` as the first) and add `data[].indicatorId` when querying more than one ID. Multi-indicator calls on `Version`-dimension sources (e.g. source `57`) require `dimension_value`
-- `countries` as ISO2, ISO3, aggregate codes, `WLD`, `all` alone, or country names — compact official names (`Vietnam` → `VNM`) and everyday aliases (`South Korea` → `KOR`, `UK` → `GBR`) resolve with a notice, the 14 official comma-containing names (`Korea, Rep.`, `Congo, Dem. Rep.`) stay intact during comma splitting, and unresolved names fail as `country_not_found` with candidate matches
+- `countries` as ISO2, ISO3, aggregate codes, `WLD`, `all` alone, or country names — compact official names (`Vietnam` → `VNM`) and everyday aliases (`South Korea` → `KOR`, `UK` → `GBR`) resolve with a notice, official comma-containing names (`Korea, Rep.`, `Congo, Dem. Rep.`) stay intact during comma splitting, and unresolved names fail as `country_not_found` with candidate matches
 - At most one of `date_range` (a year, quarter, or month, or a range of one type), `mrv` (the latest N periods across the countries), or `mrnev` (each country's own latest N non-empty values); `frequency` (`annual`, `quarterly`, `monthly`) pairs with `mrv`, `mrnev`, alone, or a matching/coarser `date_range` (keeping only rows at `frequency`, expanding coarser spans with a notice, while a coarser `frequency` than `date_range` fails as `invalid_params`); up to 4,000 observations per page
+- With `frequency` alone on the standard endpoint, up to 20,000 upstream rows are filtered before pagination. Above that, each page is filtered separately and totals count upstream rows. Continue past empty pages
 - Rows carry both country codes, `isAggregate`, and `value: null` for a missing cell, with `nullCount` per page and `lastUpdated`, the source's data vintage. Suspect standard-endpoint reads for `date_range`, `mrv`, and `mrnev` are retried once. If a required read remains inconsistent, the call returns `upstream_inconsistent`.
-- `country` and `country_codes` are aliases for `countries`, `indicator` for `indicator_id`, and `date` for `date_range`. A one-period window can overlap observations at another frequency via bounded alternate-form probing; if that check fails, the confirmed empty page carries a notice. Missing requested economies are named in caller spelling, deduplicated by economy across all modes (including multi-page no-date reads via cached source listings, and `mrnev` distinguishing all-null codes from codes with no rows or unresolved lookups).
+- `country` and `country_codes` are aliases for `countries`, `indicator` for `indicator_id`, and `date` for `date_range`. Without `frequency`, a one-period window can overlap observations at another frequency via bounded alternate-form probing; if that check fails, the confirmed empty page carries a notice. Missing requested economies are named in caller spelling, deduplicated by economy across all modes (including multi-page no-date reads via cached source listings, and `mrnev` distinguishing all-null codes from codes with no rows or unresolved lookups).
 - Indicators the standard endpoint doesn't serve (WDI Database Archives, PEFA, ICP, GDLD, International Debt Statistics: DSSI, Food Prices for Nutrition) come from their own dataset on single-ID calls, disclosed in `sourceScoped` with the release, classification, sector, or counterpart area applied (`dimension_value`, by id or label). Source-scoped reads omit `obsStatus` (forecasts are unmarked; omit `source_id` where the standard endpoint serves the source to see `"F"`), and only archive sources (`57`, `93`) carry the `"archived or superseded"` provenance note
-- `source_id` selects a dataset explicitly; discover its entity IDs with the same source on `worldbank_list_countries`. Source-only entities retain their opaque `countryCode` and an empty `countryIso3`; `sourceId` names the serving dataset when known. Globally valid codes absent from an explicit source are dropped and named in the notice (making zero data reads when all are uncovered), while unknown codes fail as `country_not_found`; unknown or unsupported sources fail as `source_not_found` / `source_not_queryable`
+- `source_id` selects a dataset explicitly, including Health Nutrition and Population Statistics (`16`) and Remittance Prices Worldwide, Receiving Countries (`77`). Discover its entity IDs with the same source on `worldbank_list_countries`. Source-only entities retain their opaque `countryCode` and an empty `countryIso3`; `sourceId` names the serving dataset when known. Globally valid codes absent from an explicit source are dropped and named in the notice (making zero data reads when all are uncovered), while unknown codes fail as `country_not_found`; unknown or unsupported sources fail as `source_not_found` / `source_not_queryable`
 
 ---
 
 ### `worldbank_get_poverty` <sub>tool</sub>
 
-- Economies by ISO3 or ISO2 code, including those PIP publishes only as model estimates (`AFG`), plus PIP's aggregates: `WLD`, regions (`SSF`, `AFE`), income groups (`LMIC`/`LMC`), lending groups (`IDX`, `IDB`, `IBD`, `REST`), and fragility groups (`FCVY`, `FCVN`; WDI's `FCS` is rejected with `FCVY` guidance, without asserting the same membership); `year` as a year, `all`, or `MRV`; any `poverty_line` (PIP applies it rounded to two decimals; each row's `povertyLine` is the line applied), defaulting to the applied PPP vintage's international line when neither threshold input is set; up to 1,000 estimates per page
+- `countries` (aliases `country`, `country_codes`) takes economy names, ISO3 or ISO2 codes, including those PIP publishes only as model estimates (`AFG`), plus PIP's aggregates: `WLD`, regions (`SSF`, `AFE`), income groups (`LMIC`/`LMC`), lending groups (`IDX`, `IDB`, `IBD`, `REST`), and fragility groups (`FCVY`, `FCVN`; WDI's `FCS` is rejected with `FCVY` guidance, without asserting the same membership); `year` as a year, `all`, or `MRV`; any `poverty_line` (PIP applies it rounded to two decimals; each row's `povertyLine` is the line applied), defaulting to the applied PPP vintage's international line when neither threshold input is set; up to 1,000 estimates per page
 - For an economy, pass `population_share` instead of `poverty_line` to find the daily welfare threshold for a fraction of the population. For the poorest 40%, pass `0.4` and read the computed `povertyLine` and achieved `headcount` together.
 - Headcount, gap, severity, and Watts index, plus the Gini coefficient, mean log deviation, polarization, and decile shares on survey rows; `estimationType` separates survey rows from gap-filled ones, whose inequality fields are null, and `isAggregate` flags aggregate rows
 - `estimateType` preserves actual/projection/nowcast provenance independently of `estimationType`; `distributionType` preserves micro/group/imputed classification. Both remain null when upstream supplies none
@@ -128,14 +135,26 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 
 ---
 
+### `worldbank_get_commodity_prices` <sub>tool</sub>
+
+- Calling without arguments returns every series for the latest published month. Use inclusive `date_from` and `date_to` (`YYYY-MM`) for history, newest first, up to 4,000 cells per page
+- `commodities` combines phrases by OR and words within a phrase by AND, ignoring case, punctuation and word order. An unmatched phrase fails as `unknown_commodity` with available names
+- `updatedOn` dates the workbook. Rows include `month`, `commodity`, `unit` (or index base), nominal `price` or null, and any identified series `note`. Check `publicationNotes` for revisions that apply to groups of series. A row’s `note` can refer to a different month.
+
+---
+
 ### `worldbank_search_projects` <sub>tool</sub>
 
-- Free-text `query` (diacritic-sensitive; balanced curly quotes and apostrophes straightened before stripping `?`, `:`, `^`, and non-proximity `~`, echoed in `appliedFilters.query`; punctuation-only queries fail as `invalid_query` before any request, and exclusion-only queries like `NOT solar` or `-solar` carry a zero-hit notice) combined by AND with `countries` (ISO3, ISO2, or a World Bank regional code such as `3W` or `3E`; `3A` is the pre-split Africa code, found only on closed and dropped operations), `region`, `sector`, `theme`, `status` (`Active`, `Pipeline` — in preparation, not yet Board-approved, with scheduled `boardApprovalDate` past or future — `Closed`, `Dropped` — cancelled or abandoned, usually before approval), `financial_type`, `es_risk_rating`, `parent_project_id`, and a board-approval window (`approved_from`/`approved_to`); up to 1,000 projects per page, newest approval first
-- Returns ID, name, `objective` (the project development objective, plain text), country, region, status, dates (`boardApprovalDate`, `effectiveDate`, `closingDate`), `ratings` (Bank ISR supervision `implementationProgress` and `developmentObjective` arrays plus `ratedOn`), `evaluation` (latest IEG closing `outcome` and `evaluatedOn`), the commitment amount with its IBRD, IDA, and grant parts, financing windows, major sectors, `sectors` (name, code, major sector, and percent share, null where the project publishes no split), `themes` (name, code, parent, and percent; null unless `include_themes`, empty where none is published), and a URL; `countryCodes` chain into the other tools, a bad code or unparseable query is a typed `invalid_country_code` / `invalid_query` error, and an empty result names the filter that emptied it
+- `project_ids` matches up to 100 exact IDs (`P` and six digits), combined by OR and intersected with other filters. The default page holds the distinct IDs. A notice names unmatched IDs only when the page covers every match
+- `query` is diacritic-sensitive. `appliedFilters.query` echoes straightened balanced quotes and apostrophes after removing `?`, `:`, `^` and non-proximity `~`. Punctuation-only queries fail as `invalid_query` and exclusion-only searches (`NOT solar`, `-solar`) carry a zero-hit notice
+- `countries` (aliases `country`, `country_codes`) takes economy names, ISO3, ISO2 and regional codes such as `3W` or `3E`. The pre-split Africa code `3A` occurs only on closed and dropped operations
+- Combine filters by AND, including `region`, `financial_type`, `status` and inclusive board dates (`approved_from`, `approved_to`). Statuses include `Active`, `Closed`, `Pipeline` (scheduled approval can be past or future) and `Dropped` (usually before approval). Up to 1,000 projects per page, newest approvals first
+- Returns `objective`, `boardApprovalDate`, `effectiveDate`, `closingDate`, `ratings` (ISR supervision of implementation progress and development objective), `completionRating` (Bank completion labels) and `evaluation` (latest independent IEG evaluation). Check conflicting completion labels such as `Substantial` against the report. `countryCodes` retain operational regions. `themes` is null unless requested and empty when unpublished. A bad code or query raises `invalid_country_code` or `invalid_query`
 - `borrower` and `implementingAgency` identify the organizations involved. `projectCost` is the reported total cost in USD — `null` when unpublished (including upstream `"0"` sentinels) and possibly lower than `totalCommitment`, while published commitment and grant zeros remain `0`. Filter by `es_risk_rating` (`H`, `S`, `M`, `L`; empty `[]` reads as unset) or use a project's ID as `parent_project_id` (trimmed and uppercased; blank reads as unset) to find its child operations. Unpublished values are null.
-- `include_abstract` (off by default) adds complete abstracts, as plain text, without changing the page size
-- `include_themes` (off by default) adds each project's themes without changing the page size
-- `sector` accepts an array of `sectors[].name` values (not `majorSectors` names), combining them by OR and with other filters by AND. A project matches when it lists the sector at any share, so weight totals by `percent`. Each name is queried bare, with a trailing space, and with the `FY17 - ` prefix, covering every upstream spelling; codes are not aliases. Unknown names return no matches; blank names and embedded caret separators fail as `invalid_sector_name`
+- `totalCommitment` can include co-financing. Use `ibrdCommitment` and `idaCommitment` for those windows and keep `grantAmount` separate. `financiers[].amountUsd` is planned funding, sometimes zero despite local funding. The amounts need not reconcile to cost
+- `include_loans` adds Finances One IBRD loans and IDA credits, excluding trust funds. Check `asOf` for USD principal, disbursed, undisbursed and cancelled amounts. Exchange rates can put disbursements above principal. An incomplete lender lookup leaves affected `loans` null with a notice
+- `include_abstract`, `include_themes` and `include_results` add complete abstracts, theme shares and results indicators without changing page size. `results` is null unless requested and empty if unpublished. `baseline`, `current` and `target` carry text values, dates and comments. The latest reading can predate closure
+- `sector` accepts an array of case-sensitive `sectors[].name` values (not `majorSectors` names), combining them by OR and with other filters by AND. A project matches when it lists the sector at any share, so weight totals by `percent`. Each name is queried bare, with a trailing space, and with the `FY17 - ` prefix, covering every upstream spelling; codes are not aliases. Unknown names return no matches; blank names and embedded caret separators fail as `invalid_sector_name`
 - `theme` accepts an array of `themes[].name` values at any level, combining them by OR and with other filters by AND. Each name is queried bare, with a leading space, and with the `FY17 - ` prefix. Matching is case-sensitive and the two taxonomies name some themes differently (`Climate Change` and `FY17 - Climate change`), so pass both spellings. A project matches at any share, and shares overlap across themes, so weight by `percent`. Blank names and embedded caret separators fail as `invalid_theme_name`
 
 ---
@@ -143,8 +162,41 @@ World Bank Open Data: 29,500+ development indicators, poverty and inequality est
 ### `worldbank_get_project_documents` <sub>tool</sub>
 
 - Accepts 1–100 World Bank project IDs (`project_ids`, `P` + 6 digits, case-insensitive, deduplicated, combined as OR) and optional exact, case-sensitive `document_types` (e.g. `Project Paper`, `Implementation Status and Results Report`, `Procurement Plan`, `Project Appraisal Document`; empty `[]` reads as unset, blank or `^` fails as `invalid_document_type`)
-- Returns disclosed project documents ordered newest first (`docdt` descending), up to 1,000 per page (100,000-result offset cap fails as `page_out_of_range`): `projectIds`, `date` (`YYYY-MM-DD`), `type`, `reportNumber`, `title`, and `https://` `url` (all nullable except `projectIds`)
-- Does not search full text or fetch document bodies; discover project IDs with `worldbank_search_projects`
+- `date_from` and `date_to` bound the document date inclusively (`YYYY-MM-DD`). Returns newest first, up to 1,000 per page. Offsets above 100,000 fail as `page_out_of_range`
+- The default endpoint supplements v3 with older v2 matches, deduplicated by document ID. A notice flags incomplete coverage. A custom endpoint runs alone. Published `projectIds` can differ from the search key or be empty
+- Both document listings return `id`, `date`, `type`, `title`, `language`, `reportNumber`, `url` and `pdfUrl` where available. Use `id` for `worldbank_get_document_text`
+
+---
+
+### `worldbank_search_documents` <sub>tool</sub>
+
+- Supply at least one of `query` (keywords or quoted phrase), `countries`, `document_types`, `languages` or inclusive document dates (`date_from`, `date_to`). Types and languages take exact, case-sensitive names. Values within a filter combine by OR, filters by AND
+- `sort` defaults to `relevance` with text and `newest` otherwise. Up to 1,000 per page with a maximum offset of 100,000
+- Adds `authors`, optional `include_abstract` text and leading country and document type counts in `facets`. The display string `countries` can use a different order from `countryCodes`
+
+---
+
+### `worldbank_get_document_text` <sub>tool</sub>
+
+- Pass one numeric WDS `document_id` as a string. `offset` counts Unicode code points from zero after line-ending normalization. `limit` defaults to 20,000 characters and clamps at 1,000,000
+- `find` locates the first match from the offset ignoring case and whitespace differences. A miss returns empty text and a notice. Continue without `find` at `nextOffset` until null
+- Check OCR against `pdfUrl`. Unknown ID, unavailable text and invalid starting position give `document_not_found`, `document_text_unavailable` and `offset_out_of_range` respectively
+
+---
+
+### `worldbank_search_procurement_notices` <sub>tool</sub>
+
+- Combine `query`, `countries`, `notice_types`, up to 100 `project_ids` and inclusive `deadline_from` or `deadline_to` dates (`YYYY-MM-DD`). Up to 1,000 per page with a maximum offset of 100,000
+- Defaults to deadlines from today (UTC), soonest first. Project IDs without dates include past notices and undated awards. Historical searches, including a past upper bound alone, sort by newest publication
+- `include_details` adds bidder instructions and contacts. Check the linked notice for local time and eligibility. A matching deadline alone cannot establish that bidding remains open
+
+---
+
+### `worldbank_search_contract_awards` <sub>tool</sub>
+
+- Supply at least one filter among `project_ids` (up to 100), borrower `countries`, `supplier_countries`, `supplier`, `fiscal_years` (FY2020 onward) and inclusive USD `min_amount`. Fields combine by AND, list entries by OR
+- `supplier` matches a case-insensitive fragment. Wildcards (`%`, `_`, `[`, `]`) fail as `invalid_filter`
+- Up to 1,000 borrower-reported supplier rows per page. Group by `contractNumber` before totaling `amountUsd` because joint venture members can each carry the full award. Check `signingDate` and ledger `asOf` separately
 
 ---
 
@@ -166,8 +218,8 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 World Bank-specific:
 
-- Full World Bank Open Data coverage across four separate upstream APIs — the Indicators API, the Poverty and Inequality Platform, the Projects lending portfolio, and the Documents & Reports (WDS) API
-- 60+ years of development data (PIP coverage from 1963) across 29,500+ indicators for 200+ countries and regional aggregates
+- Separate sources for development indicators, PIP estimates, project financing, procurement and disclosed documents
+- Daily, on-demand refresh of the monthly Pink Sheet and historical classification workbooks
 - Client-side keyword search over the indicator catalog, since the upstream `searchterm` parameter doesn't filter
 - Null-value transparency — `null` observations and `nullCount` surfaced rather than silently dropped
 - `isAggregate` distinguishes global country and data rows from aggregates; source-entity listings retain their own identifiers without inventing global classifications
@@ -178,7 +230,7 @@ Agent-friendly output:
 - Structured error contracts with typed `reason` codes and actionable `recovery` hints on every tool
 - Every tool and resource call spends one 50-second deadline across all its upstream requests. A call the World Bank holds past it fails as a retryable `upstream_timeout` naming the API and the next step, before the MCP SDK client's 60 s default gives up
 - Consistent pagination metadata (`totalCount`, `currentPage`, `totalPages`) across all list/search/data tools, with a notice naming the pages that exist when a request runs past the end
-- Every paged tool honors `per_page` up to its page maximum (data 4000, indicator search 3000, poverty, projects, and project documents 1000, countries 300, sources 100); larger requests are served at that maximum with requested/served sizes and a notice. `WORLDBANK_CLAMP_LIMITS=false` advertises each maximum in the input schema and rejects a larger `per_page` instead. The default is 50
+- `per_page` (alias `limit`) defaults to 50 except for exact project searches and latest-month prices. Above-cap requests return a notice with the requested and served sizes. `WORLDBANK_CLAMP_LIMITS=false` advertises each maximum and rejects larger requests. Document text uses character offsets and its own `limit`
 
 ## Getting started
 
@@ -289,12 +341,15 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 
 | Directory | Purpose |
 |:---|:---|
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). Ten tools covering topics, sources, countries, indicators, data, poverty, projects, and project documents. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and shared output helpers. |
 | `src/mcp-server/resources` | Resource definitions. Indicator and country metadata resources. |
 | `src/services/worldbank` | World Bank Indicators API service layer — API client and domain types. |
 | `src/services/pip` | Poverty and Inequality Platform API service layer — separate client and domain types. |
 | `src/services/projects` | Projects API service layer — separate client and domain types. |
-| `src/services/documents` | Documents & Reports (WDS) API service layer — separate client and domain types. |
+| `src/services/documents` | Documents & Reports search, project listings and text retrieval. |
+| `src/services/finances` | Finances One loans, credits and contract awards. |
+| `src/services/procurement` | Procurement notices and bidder instructions. |
+| `src/services/workbooks` | Shared workbook reader and Pink Sheet prices. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `tests/` | Unit and integration tests, mirroring the `src/` structure. |
 | `skills/` | The published `worldbank-guide` agent skill, served over MCP and shipped in npm, the MCPB bundle, and Docker. |

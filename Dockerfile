@@ -158,7 +158,7 @@ ARG APP_VERSION
 ARG BUILD_DATE
 ARG VCS_REF
 LABEL org.opencontainers.image.title="worldbank-mcp-server"
-LABEL org.opencontainers.image.description="Query 29,500+ World Bank development indicators for 200+ countries across 60+ years via MCP. STDIO or Streamable HTTP."
+LABEL org.opencontainers.image.description="Query 29,500+ World Bank indicator records, poverty, lending, procurement, documents and commodity prices via MCP. STDIO or Streamable HTTP."
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/cyanheads/worldbank-mcp-server"
 LABEL org.opencontainers.image.url="https://github.com/cyanheads/worldbank-mcp-server#readme"
