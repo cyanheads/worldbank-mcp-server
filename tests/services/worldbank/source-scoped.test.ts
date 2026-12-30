@@ -311,7 +311,7 @@ describe('readRow', () => {
       ],
       value: 627080,
     };
-    expect(readRow(raw, 'Version')).toEqual({
+    expect(readRow(raw, { sourceId: '57', dimension: 'Version' })).toEqual({
       indicatorId: 'SM.POP.REFG.OR',
       countryId: 'SDN',
       countryName: 'Sudan',
@@ -330,7 +330,7 @@ describe('readRow', () => {
       ],
       value: 1,
     };
-    expect(readRow(raw, 'Counterpart-Area')).toMatchObject({
+    expect(readRow(raw, { sourceId: '6', dimension: 'Counterpart-Area' })).toMatchObject({
       countryName: 'Zambia',
       dimension: { id: '905', label: 'World Bank-IDA' },
     });
@@ -344,7 +344,7 @@ describe('readRow', () => {
       ],
       value: null,
     };
-    expect(readRow(raw, 'Counterpart-Area')).toEqual({
+    expect(readRow(raw, { sourceId: '6', dimension: 'Counterpart-Area' })).toEqual({
       countryId: 'AGO',
       countryName: '',
       period: '2027M11',
@@ -355,12 +355,18 @@ describe('readRow', () => {
 
   it('cannot place a row with no country or no time', () => {
     expect(
-      readRow({ variable: [{ concept: 'Time', id: 'YR2015' }], value: 1 }, undefined),
+      readRow(
+        { variable: [{ concept: 'Time', id: 'YR2015' }], value: 1 },
+        { sourceId: '6', dimension: undefined },
+      ),
     ).toBeUndefined();
     expect(
-      readRow({ variable: [{ concept: 'Country', id: 'USA' }], value: 1 }, undefined),
+      readRow(
+        { variable: [{ concept: 'Country', id: 'USA' }], value: 1 },
+        { sourceId: '6', dimension: undefined },
+      ),
     ).toBeUndefined();
-    expect(readRow({ value: 1 }, undefined)).toBeUndefined();
+    expect(readRow({ value: 1 }, { sourceId: '6', dimension: undefined })).toBeUndefined();
   });
 });
 

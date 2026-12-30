@@ -119,12 +119,9 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }) {
   return result.content.map((block) => block.text ?? '').join('\n');
 }
 
-async function loadTool() {
-  const { worldbankGetPoverty } = await import(
-    '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js'
-  );
-  return worldbankGetPoverty;
-}
+const { worldbankGetPoverty: tool } = await import(
+  '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js'
+);
 
 describe('worldbankGetPoverty', () => {
   beforeEach(() => {
@@ -149,7 +146,6 @@ describe('worldbankGetPoverty', () => {
       ],
       total: 3,
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: ['USA', 'IND'] });
     expect(result.structuredContent).toMatchObject({
       estimates: [
@@ -165,7 +161,6 @@ describe('worldbankGetPoverty', () => {
 
   it('returns the inequality block for a survey year', async () => {
     await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     const input = tool.input.parse({ countries: 'USA', year: '2022', poverty_line: 3 });
     const result = await tool.handler(input, ctx);
@@ -184,7 +179,6 @@ describe('worldbankGetPoverty', () => {
 
   it('defaults fill_gaps to true and passes it to the service', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const input = tool.input.parse({ countries: 'USA', year: '2022' });
 
     expect(input.fill_gaps).toBe(true);
@@ -194,7 +188,6 @@ describe('worldbankGetPoverty', () => {
 
   it('echoes the applied fill_gaps value in appliedFilters', async () => {
     await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
 
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'USA', year: '2022' }), ctx);
@@ -210,7 +203,6 @@ describe('worldbankGetPoverty', () => {
 
   it('echoes the page size actually used, caller-supplied or server default', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
 
     const explicit = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'USA', per_page: 250 }), explicit);
@@ -224,7 +216,6 @@ describe('worldbankGetPoverty', () => {
 
   it('omits povertyLine from appliedFilters when the upstream default was used', async () => {
     await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'USA', year: '2022' }), ctx);
 
@@ -236,7 +227,6 @@ describe('worldbankGetPoverty', () => {
 
   it('surfaces a notice explaining the null inequality fields on a gap-filled result', async () => {
     await stubService({ rows: [gapFilledRow], total: 1, gapFilled: true });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     const result = await tool.handler(tool.input.parse({ countries: 'IND', year: '2019' }), ctx);
 
@@ -253,7 +243,6 @@ describe('worldbankGetPoverty', () => {
 
   it('does not raise the gap-filled notice when every row came from a survey', async () => {
     await stubService({ rows: [surveyRow], total: 1, gapFilled: false });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'USA', year: '2022' }), ctx);
     expect(getEnrichment(ctx).notice).toBeUndefined();
@@ -264,7 +253,6 @@ describe('worldbankGetPoverty', () => {
 
   it('says on both surfaces that rows stand on surveys alone when the gap-filled estimates were unavailable', async () => {
     await stubService({ rows: [surveyRow], total: 1, gapFillUnavailable: true });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', year: '2022' });
 
     expect(result.isError).toBeFalsy();
@@ -282,7 +270,6 @@ describe('worldbankGetPoverty', () => {
       gapFilled: true,
       gapFillUnavailable: true,
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: ['IND', 'USA'], year: '2022' });
 
     const notice = (result.structuredContent as { notice: string }).notice;
@@ -294,7 +281,6 @@ describe('worldbankGetPoverty', () => {
 
   it('keeps the survey-only notice on a page past the end of the result', async () => {
     await stubService({ rows: [], total: 1, page: 2, pages: 1, gapFillUnavailable: true });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', year: '2022', page: 2 });
 
     const notice = (result.structuredContent as { notice: string }).notice;
@@ -311,7 +297,6 @@ describe('worldbankGetPoverty', () => {
       total: 2,
       gapFilled: true,
     });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: ['IND', 'USA', 'BRA'], year: '2019' }), ctx);
 
@@ -323,7 +308,6 @@ describe('worldbankGetPoverty', () => {
 
   it('splits a single string on the comma and semicolon separators', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     await tool.handler(
       tool.input.parse({ countries: 'IND;USA, BRA', year: '2019' }),
       createMockContext({ errors: tool.errors }),
@@ -340,7 +324,6 @@ describe('worldbankGetPoverty', () => {
     'splits the pipe-joined countries %j and echoes them comma-joined',
     async (countries, codes) => {
       const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries, year: '2021' });
 
       expect(result.isError).toBeFalsy();
@@ -356,7 +339,6 @@ describe('worldbankGetPoverty', () => {
     'rejects %j, which splits to no code, at the schema before any request',
     async (countries) => {
       const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries });
 
       expect(result.isError).toBe(true);
@@ -372,7 +354,6 @@ describe('worldbankGetPoverty', () => {
 
   it('returns an empty result with a broadening notice under gap-filling', async () => {
     await stubService({ rows: [], total: 0 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     const result = await tool.handler(tool.input.parse({ countries: 'TWN', year: '1970' }), ctx);
 
@@ -382,7 +363,6 @@ describe('worldbankGetPoverty', () => {
 
   it('points an empty survey-only result at fill_gaps', async () => {
     await stubService({ rows: [], total: 0 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'IND', year: '2019', fill_gaps: false }), ctx);
     expect(getEnrichment(ctx).notice).toMatch(/fill_gaps is false/);
@@ -390,7 +370,6 @@ describe('worldbankGetPoverty', () => {
 
   it('flags a page past the end on both surfaces, echoing the page it was asked for', async () => {
     await stubService({ rows: [], total: 1, page: 2, pages: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       countries: 'IND',
       year: '2022',
@@ -421,7 +400,6 @@ describe('worldbankGetPoverty', () => {
       perPage: 1000,
       gapFilled: total > 0,
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'all', per_page: 1001 });
     expect(getPoverty.mock.calls[0]?.[0]).toMatchObject({ perPage: 1000 });
     expect(result.structuredContent).toMatchObject({
@@ -433,7 +411,6 @@ describe('worldbankGetPoverty', () => {
 
   it('echoes no requestedPerPage when the requested size fit', async () => {
     await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'USA', per_page: 70 }), ctx);
 
@@ -444,13 +421,11 @@ describe('worldbankGetPoverty', () => {
   });
 
   it('keeps accepting per_page up to 1000 at the schema', async () => {
-    const tool = await loadTool();
     expect(tool.input.safeParse({ countries: 'all', per_page: 1000 }).success).toBe(true);
   });
 
   it('reads limit as per_page, on both surfaces', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', limit: 5 } as never);
 
     expect(result.isError).toBeFalsy();
@@ -461,7 +436,6 @@ describe('worldbankGetPoverty', () => {
 
   it('clamps limit just as per_page', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', limit: 5000 } as never);
     expect(result.isError).toBeFalsy();
     expect(getPoverty.mock.calls[0]?.[0]).toMatchObject({ perPage: 1000 });
@@ -473,7 +447,6 @@ describe('worldbankGetPoverty', () => {
 
   it('flags a page past the end at the page size limit asked for', async () => {
     await stubService({ rows: [], total: 1, page: 2, pages: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'IND', page: 2, limit: 1 } as never);
 
     expect((result.structuredContent as { notice: string }).notice).toMatch(
@@ -483,7 +456,6 @@ describe('worldbankGetPoverty', () => {
 
   it('still rejects limit sent alongside per_page', async () => {
     await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       countries: 'USA',
       per_page: 10,
@@ -500,7 +472,6 @@ describe('worldbankGetPoverty', () => {
   // ─── Input validation ─────────────────────────────────────────────────────
 
   it('rejects malformed input at the schema, before any request goes out', async () => {
-    const tool = await loadTool();
     // An empty country must not widen to every economy the way a bare separator would.
     expect(tool.input.safeParse({ countries: '' }).success).toBe(false);
     expect(tool.input.safeParse({ countries: ',' }).success).toBe(false);
@@ -522,7 +493,6 @@ describe('worldbankGetPoverty', () => {
 
   it('accepts blank optional fields from form-based clients as absent', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     const input = tool.input.parse({
       countries: 'USA',
       year: '',
@@ -545,7 +515,6 @@ describe('worldbankGetPoverty', () => {
       'PIP does not recognize the country code(s) "ZZZ".',
       'country_not_found',
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'ZZZ' });
     expect((result.structuredContent as { error: { data: object } }).error.data).toMatchObject({
       reason: 'country_not_found',
@@ -559,7 +528,6 @@ describe('worldbankGetPoverty', () => {
       'PIP rejected the value supplied for welfare_type.',
       'invalid_parameter',
     );
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await expect(tool.handler(tool.input.parse({ countries: 'USA' }), ctx)).rejects.toMatchObject({
       data: { reason: 'invalid_parameter' },
@@ -572,7 +540,6 @@ describe('worldbankGetPoverty', () => {
       'PIP returned HTTP 500 for country code(s) "KEN", with no detail on the cause.',
       'upstream_unavailable',
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'KEN' });
     expect((result.structuredContent as { error: { data: object } }).error.data).toMatchObject({
       reason: 'upstream_unavailable',
@@ -590,7 +557,6 @@ describe('worldbankGetPoverty', () => {
     'keeps the reason, its recovery, and the queried countries on a %s re-throw',
     async (reason, code) => {
       await stubServiceError(code, `PIP failed with ${reason}.`, reason);
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries: 'KEN;UGA' });
 
       const error = (result.structuredContent as { error: { code: number; data: object } }).error;
@@ -611,7 +577,6 @@ describe('worldbankGetPoverty', () => {
       'upstream_unavailable',
       { countryCodes: 'KEN', status: 503 },
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'KEN' });
 
     const data = (result.structuredContent as { error: { data: Record<string, unknown> } }).error
@@ -631,7 +596,6 @@ describe('worldbankGetPoverty', () => {
     vi.mocked(getPipService).mockReturnValue({
       getPoverty: vi.fn().mockRejectedValue(callDeadlineExceeded('pip')),
     } as never);
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BOL', year: '2016' });
 
     const error = (
@@ -665,7 +629,6 @@ describe('worldbankGetPoverty', () => {
       '@/services/call-deadline.js'
     );
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
     await tool.handler(
       tool.input.parse({ countries: 'USA' }),
       createMockContext({ errors: tool.errors }),
@@ -678,7 +641,6 @@ describe('worldbankGetPoverty', () => {
 
   it('echoes the poverty line sent while rows carry the line PIP applied, as the description says', async () => {
     await stubService({ rows: [{ ...surveyRow, povertyLine: 6.95 }], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', poverty_line: 6.953 });
 
     expect(result.structuredContent).toMatchObject({
@@ -699,7 +661,6 @@ describe('worldbankGetPoverty', () => {
       'invalid_parameter',
       { parameters: ['year'], recovery: { hint: 'stale service hint' } },
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'KEN', year: '1950' });
 
     const hint = (result.structuredContent as { error: { data: { recovery: { hint: string } } } })
@@ -709,7 +670,6 @@ describe('worldbankGetPoverty', () => {
 
   it('rethrows an unrecognized upstream error untouched', async () => {
     await stubServiceError(JsonRpcErrorCode.Timeout, 'Request timed out.', 'something_else');
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await expect(tool.handler(tool.input.parse({ countries: 'USA' }), ctx)).rejects.toMatchObject({
       data: { reason: 'something_else' },
@@ -720,7 +680,6 @@ describe('worldbankGetPoverty', () => {
 
   it('forwards ppp_version to the service and reads a blank one as absent', async () => {
     const getPoverty = await stubService({ rows: [surveyRow], total: 1 });
-    const tool = await loadTool();
 
     await tool.handler(
       tool.input.parse({ countries: 'IND', ppp_version: '2017' }),
@@ -736,7 +695,6 @@ describe('worldbankGetPoverty', () => {
   });
 
   it('accepts only a four-digit vintage year at the schema', async () => {
-    const tool = await loadTool();
     expect(tool.input.safeParse({ countries: 'IND', ppp_version: '2021' }).success).toBe(true);
     expect(tool.input.safeParse({ countries: 'IND', ppp_version: '17' }).success).toBe(false);
     expect(tool.input.safeParse({ countries: 'IND', ppp_version: '2017 PPP' }).success).toBe(false);
@@ -750,7 +708,6 @@ describe('worldbankGetPoverty', () => {
       pppVersion: '2017',
       releaseVersion: '20260324',
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', year: '2022' });
 
     expect(result.isError).toBeFalsy();
@@ -767,7 +724,6 @@ describe('worldbankGetPoverty', () => {
       "PPP vintage 2011 is not available: PIP's current data release (20260324) is published at PPP vintages 2021, 2017.",
       'ppp_version_unavailable',
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'USA', ppp_version: '2011' });
 
     expect(result.isError).toBe(true);
@@ -788,7 +744,6 @@ describe('worldbankGetPoverty', () => {
 
   it('carries survey comparability on both surfaces, null on a gap-filled row', async () => {
     await stubService({ rows: [surveyRow, gapFilledRow], total: 2, gapFilled: true });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: ['USA', 'IND'] });
 
     const estimates = (result.structuredContent as { estimates: Array<Record<string, unknown>> })
@@ -805,7 +760,6 @@ describe('worldbankGetPoverty', () => {
   // ─── Rendering ────────────────────────────────────────────────────────────
 
   it('renders the poverty and inequality fields into content[]', async () => {
-    const tool = await loadTool();
     const [block] = tool.format?.({ estimates: [surveyRow, gapFilledRow] }) ?? [];
     const text = (block as { text: string }).text;
 
@@ -819,7 +773,6 @@ describe('worldbankGetPoverty', () => {
   });
 
   it('renders an empty result without throwing', async () => {
-    const tool = await loadTool();
     const [block] = tool.format?.({ estimates: [] }) ?? [];
     expect((block as { text: string }).text).toContain('No estimates returned.');
   });

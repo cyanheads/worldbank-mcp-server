@@ -13,6 +13,8 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
+import { WorldBankApiService } from '@/services/worldbank/worldbank-service.js';
 
 // ─── fetchWithTimeout mock ────────────────────────────────────────────────────
 // We need to intercept HTTP calls before importing the service. The mock must
@@ -225,7 +227,6 @@ describe('WorldBankApiService', () => {
       catalogCacheTtlMs: 60_000,
     } as never);
 
-    const { WorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
     const storage = createInMemoryStorage();
     service = new WorldBankApiService(makeConfig() as never, storage);
   });
@@ -1031,7 +1032,7 @@ describe('WorldBankApiService', () => {
       createMockContext(),
     );
     expect(
-      result.countries.map((c) => ('region' in c ? [c.name, c.region.name] : [c.name])),
+      result.countries.map((c) => ('region' in c ? [c.name, c.region?.name] : [c.name])),
     ).toEqual([
       ['Sub-Saharan Africa', 'Aggregates'],
       ['Angola', 'Sub-Saharan Africa'],
@@ -1512,6 +1513,7 @@ describe('WorldBankApiService', () => {
   });
 
   it('listCountries: throws notFound on invalid filter (WbErrorEnvelope)', async () => {
+    mockResponse([pagingObj({ total: 1 }), [{ code: 'SSF', name: 'Sub-Saharan Africa' }]]);
     fetchWithTimeoutMock.mockResolvedValueOnce({
       text: async () =>
         JSON.stringify({ message: [{ id: '120', key: 'Invalid region', value: 'Bad filter' }] }),
@@ -3284,7 +3286,7 @@ describe('WorldBankApiService', () => {
       // Captures GEP source-27 shape (country.id "1E"/"EM"/"1T", countryiso3code "AME"/"EMD"/"WLT")
       // plus source-57/80/69/58/54 codes and non-aggregate controls.
       mockResponse([
-        pagingObj({ total: 18, ...(sourceid && { sourceid }) }),
+        pagingObj({ total: 20, ...(sourceid && { sourceid }) }),
         [
           { ...rawDataPoint('1E', 'AME', 'Advanced economies', '2027'), obs_status: 'F' },
           {
@@ -3507,9 +3509,6 @@ describe('WorldBankApiService', () => {
         [...groups, ...controls, 'USA'].map((code) => rawDataPoint(code, '', code, '2024')),
       ]);
       mockAggregateLookup();
-      const { worldbankGetData } = await import(
-        '@/mcp-server/tools/definitions/worldbank-get-data.tool.js'
-      );
       const { initWorldBankApiService } = await import('@/services/worldbank/worldbank-service.js');
       initWorldBankApiService(makeConfig() as never, createInMemoryStorage());
       const result = await runToolContract(worldbankGetData, {
@@ -4355,7 +4354,7 @@ describe('WorldBankApiService', () => {
     'getData: asks upstream for per_page=%i as %i rows of the whole span, one page',
     async (perPage, served) => {
       mockResponse([
-        pagingObj({ total: 450, pages: Math.ceil(450 / served), per_page: served }),
+        pagingObj({ total: 4500, pages: Math.ceil(4500 / served), per_page: served }),
         observations(served),
       ]);
       mockAggregateLookup();
@@ -4367,7 +4366,7 @@ describe('WorldBankApiService', () => {
       const url = new URL(fetchWithTimeoutMock.mock.calls[0]?.[0] as string);
       expect(url.searchParams.get('per_page')).toBe(String(served));
       expect(url.searchParams.get('date')).toBe('1900:2100');
-      expect(result).toMatchObject({ perPage: served, total: 450 });
+      expect(result).toMatchObject({ perPage: served, total: 4500 });
       expect(result.data).toHaveLength(served);
     },
   );

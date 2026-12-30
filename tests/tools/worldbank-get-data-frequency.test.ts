@@ -1028,10 +1028,7 @@ describe('frequency without mrv or mrnev', () => {
           page,
         }),
       );
-      // A page past the end shows no rows, so page 1 is read to learn which form upstream served.
-      expect(dates()).toEqual(
-        page === 3 ? ['1900M01:2100M12', '1900M01:2100M12'] : ['1900M01:2100M12'],
-      );
+      expect(dates()).toEqual(page === 1 ? ['1900M01:2100M12', '1900M01:2100M12'] : []);
     }
 
     const [first, second, third] = pages.map((p) => p.structured);
@@ -1050,10 +1047,11 @@ describe('frequency without mrv or mrnev', () => {
     expect(third?.notice).toMatch(/^Page 3 is past the end of the results/);
   });
 
-  it('reads only the page asked for, as upstream page N at the served size', async () => {
+  it('checks the requested page size before making a bounded read on a cold second page', async () => {
     await call({ indicator_id: 'CPTOTSAXN', countries: 'KE', frequency: 'monthly', page: 2 });
 
-    expect(dataRequests).toHaveLength(1);
+    expect(dataRequests).toHaveLength(2);
+    expect(dataRequests[1]?.searchParams.get('per_page')).toBe('20000');
     expect(
       ['date', 'page', 'per_page'].map((k) => dataRequests[0]?.searchParams.get(k)).join(' '),
     ).toBe('1900M01:2100M12 2 50');
@@ -1625,7 +1623,7 @@ describe('frequency with date_range and input checks', () => {
           frequency: 'monthly',
         },
         expectedSnippet:
-          'Try date_range "2024" with frequency "annual" or date_range "2024Q1" with frequency "quarterly", broaden date_range, or omit frequency.',
+          'Broaden date_range or replace it with mrnev=1 for each country\'s latest non-empty value. If this series uses another frequency, try date_range "2024" with frequency "annual" or date_range "2024Q1" with frequency "quarterly", or omit frequency.',
         hop2Calls: [
           {
             indicator_id: 'NY.GDP.PCAP.CD',
@@ -1650,7 +1648,7 @@ describe('frequency with date_range and input checks', () => {
           frequency: 'quarterly',
         },
         expectedSnippet:
-          'Try date_range "2023" with frequency "annual" or frequency "monthly", broaden date_range, or omit frequency.',
+          'Broaden date_range or replace it with mrnev=1 for each country\'s latest non-empty value. If this series uses another frequency, try date_range "2023" with frequency "annual" or frequency "monthly", or omit frequency.',
         hop2Calls: [
           {
             indicator_id: 'NY.GDP.PCAP.CD',
@@ -1675,7 +1673,7 @@ describe('frequency with date_range and input checks', () => {
           frequency: 'annual',
         },
         expectedSnippet:
-          'Try frequency "quarterly" or "monthly", broaden date_range, or omit frequency.',
+          'Broaden date_range or replace it with mrnev=1 for each country\'s latest non-empty value. If this series uses another frequency, try frequency "quarterly" or "monthly", or omit frequency.',
         hop2Calls: [
           {
             indicator_id: 'DP.DOD.DECD.CR.BC.CD',

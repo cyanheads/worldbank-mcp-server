@@ -7,7 +7,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { documentLines, documentRow } from '@/mcp-server/tools/document-row.js';
 import { pagePastEndNotice } from '@/mcp-server/tools/page-past-end-notice.js';
 import { pageSizeReducedNotice } from '@/mcp-server/tools/page-size-reduced-notice.js';
 import { perPageInput, resolvePerPage } from '@/mcp-server/tools/per-page.js';
@@ -15,10 +16,10 @@ import { withCallDeadline } from '@/services/call-deadline.js';
 import {
   DOCUMENTS_TIMEOUT_HINT,
   getDocumentsService,
-  MAX_PROJECT_IDS,
   normalizeDocumentTypes,
-  normalizeProjectIds,
 } from '@/services/documents/documents-service.js';
+import { dateRange } from '@/services/documents/search-filters.js';
+import { MAX_PROJECT_IDS, normalizeProjectIds } from '@/services/project-ids.js';
 import { MAX_PROJECT_DOCUMENTS_PER_PAGE } from '@/services/response-budget.js';
 
 /** Matches a World Bank project ID (`P` + 6 digits) with optional surrounding whitespace; no `/i` flag. */
@@ -27,7 +28,7 @@ const PROJECT_ID_INPUT = /^\s*[Pp][0-9]{6}\s*$/;
 export const worldbankGetProjectDocuments = tool('worldbank_get_project_documents', {
   title: 'Get World Bank Project Documents',
   description:
-    'List disclosed documents for 1–100 World Bank project IDs (restructuring papers, ISRs, appraisals, procurement plans) from the Documents & Reports API, newest first. Discover project IDs with worldbank_search_projects. Does not search full text or fetch document bodies.',
+    'List disclosed documents for 1–100 project IDs, newest first, including restructuring papers, ISRs and procurement plans. Discover IDs with worldbank_search_projects. Search the archive with worldbank_search_documents and read text with worldbank_get_document_text.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { limit: 'per_page' },
   input: z.object({
@@ -50,28 +51,14 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
       .describe(
         'Optional exact, case-sensitive document types combined as OR (empty array = unset). Common values: Project Paper, Implementation Status and Results Report, Procurement Plan, Environmental Assessment, Auditing Document, Project Appraisal Document.',
       ),
+    date_from: z.string().optional().describe('Earliest document date, inclusive YYYY-MM-DD.'),
+    date_to: z.string().optional().describe('Latest document date, inclusive YYYY-MM-DD.'),
     page: z.number().int().min(1).default(1).describe('Page number, 1-based.'),
     per_page: perPageInput(MAX_PROJECT_DOCUMENTS_PER_PAGE),
   }),
   output: z.object({
     documents: z
-      .array(
-        z
-          .object({
-            projectIds: z
-              .array(z.string())
-              .describe('Project IDs listed on the document; empty when omitted upstream.'),
-            date: z.string().nullable().describe('Document date (YYYY-MM-DD); null when absent.'),
-            type: z.string().nullable().describe('Upstream document type; null when absent.'),
-            reportNumber: z.string().nullable().describe('Report number; null when absent.'),
-            title: z.string().nullable().describe('Disclosed title; null when absent.'),
-            url: z
-              .string()
-              .nullable()
-              .describe('HTTPS document page on documents.worldbank.org; null when absent.'),
-          })
-          .describe('A disclosed project document.'),
-      )
+      .array(documentRow.describe('A disclosed project document.'))
       .describe('Documents on this page, newest first.'),
   }),
 
@@ -80,6 +67,8 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
       .object({
         projectIds: z.array(z.string()).describe('Normalized project IDs applied.'),
         documentTypes: z.array(z.string()).optional().describe('Document types applied.'),
+        dateFrom: z.string().optional().describe('Earliest document date.'),
+        dateTo: z.string().optional().describe('Latest document date.'),
         page: z.number().describe('Page requested.'),
         perPage: z.number().describe('Page size served, after any cap reduction.'),
         requestedPerPage: z
@@ -109,6 +98,8 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
           ...(filters.documentTypes === undefined
             ? []
             : [`document_types=${filters.documentTypes.map(escapeMarkdownInline).join(', ')}`]),
+          ...(filters.dateFrom ? [`date_from=${filters.dateFrom}`] : []),
+          ...(filters.dateTo ? [`date_to=${filters.dateTo}`] : []),
           `page=${filters.page}`,
           `per_page=${filters.perPage}${filters.requestedPerPage === undefined ? '' : ` (requested ${filters.requestedPerPage})`}`,
         ].join(', ')}`,
@@ -116,6 +107,22 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
   },
 
   errors: [
+    {
+      reason: 'invalid_date',
+      code: JsonRpcErrorCode.ValidationError,
+      severity: 'notice',
+      when: 'Invalid calendar date.',
+      recovery: 'Use YYYY-MM-DD from 1000-01-01 through 9999-12-30.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'reversed_date_range',
+      code: JsonRpcErrorCode.ValidationError,
+      severity: 'notice',
+      when: 'Reversed dates.',
+      recovery: 'Put the earlier date first or omit a bound.',
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_document_type',
       code: JsonRpcErrorCode.ValidationError,
@@ -152,6 +159,7 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
 
   async handler(input, ctx) {
     const call = withCallDeadline(ctx);
+    const dates = dateRange(input.date_from, input.date_to);
     const projectIds = normalizeProjectIds(input.project_ids);
     const documentTypes = normalizeDocumentTypes(input.document_types ?? []);
 
@@ -175,6 +183,7 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
       result = await getDocumentsService().getProjectDocuments(
         {
           projectIds,
+          ...dates,
           ...(documentTypes.length > 0 && { documentTypes }),
           page: input.page,
           perPage: pageSize.served,
@@ -193,6 +202,7 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
 
     ctx.enrich({
       appliedFilters: {
+        ...dates,
         projectIds,
         ...(documentTypes.length > 0 && { documentTypes }),
         page: input.page,
@@ -205,8 +215,20 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
     });
 
     const notices: string[] = [];
+    if (result.incomplete)
+      notices.push(
+        'Historical coverage is incomplete. Results and totals use only the current index and may omit older agreements.',
+      );
     if (result.total === 0) {
-      if (documentTypes.length > 0) {
+      if (dates.dateFrom || dates.dateTo) {
+        notices.push(
+          `No matching documents in the available records for ${dates.dateFrom ?? 'any start'} through ${dates.dateTo ?? 'any end'}. Widen the document date range.`,
+        );
+      } else if (result.incomplete) {
+        notices.push(
+          'No matching documents in the current index. Retry to check older agreements.',
+        );
+      } else if (documentTypes.length > 0) {
         notices.push(
           `No documents matched project_ids (${projectIds.join(', ')}) with document_types (${documentTypes.join(', ')}). Document type matching is exact and case-sensitive; omit document_types to list all disclosed documents for these projects.`,
         );
@@ -246,11 +268,7 @@ export const worldbankGetProjectDocuments = tool('worldbank_get_project_document
 
     const lines: string[] = ['# World Bank Project Documents'];
     for (const doc of result.documents) {
-      lines.push(
-        `\n- **title:** ${doc.title === null ? 'null' : escapeMarkdownInline(doc.title)}`,
-        `- **projectIds:** ${doc.projectIds.map(escapeMarkdownInline).join(', ') || 'none'} | **date:** ${doc.date === null ? 'null' : escapeMarkdownInline(doc.date)} | **type:** ${doc.type === null ? 'null' : escapeMarkdownInline(doc.type)} | **reportNumber:** ${doc.reportNumber === null ? 'null' : escapeMarkdownInline(doc.reportNumber)}`,
-        `- **url:** ${doc.url === null ? 'null' : markdownLink(doc.url, doc.url)}`,
-      );
+      lines.push(...documentLines(doc));
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

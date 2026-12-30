@@ -104,6 +104,10 @@ const projects = {
       idaCommitment: 0,
       grantAmount: null,
       financialTypes: [raw],
+      financiers: [],
+      completionRating: null,
+      results: null,
+      loans: null,
       esRiskRating: raw,
       parentProjectId: raw,
       ratings: { implementationProgress: [raw], developmentObjective: [raw], ratedOn: raw },
@@ -120,6 +124,9 @@ const documents = {
   documents: [
     {
       projectIds: [raw],
+      id: raw,
+      language: raw,
+      pdfUrl: raw,
       date: raw,
       type: raw,
       reportNumber: raw,
@@ -135,7 +142,7 @@ it.each([
   ['countries', () => worldbankListCountries.format!(country), 3],
   ['poverty', () => worldbankGetPoverty.format!(poverty), 11],
   ['projects', () => worldbankSearchProjects.format!(projects), 30],
-  ['documents', () => worldbankGetProjectDocuments.format!(documents), 7],
+  ['documents', () => worldbankGetProjectDocuments.format!(documents), 11],
 ] as const)('preserves each hostile %s field at its rendering boundary', (_name, render, count) => {
   const before = JSON.stringify([data, multiData, country, poverty, projects, documents]);
   const text = render()
@@ -190,6 +197,8 @@ it('escapes caller text in each custom applied-filter trailer', () => {
       parentProjectId: raw,
       includeAbstract: true,
       includeThemes: true,
+      includeResults: true,
+      includeLoans: true,
       page: 1,
       perPage: 1000,
       requestedPerPage: 2000,

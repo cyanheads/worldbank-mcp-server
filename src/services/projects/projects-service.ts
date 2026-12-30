@@ -11,7 +11,7 @@
  * @module services/projects/projects-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   McpError,
@@ -32,6 +32,7 @@ import { MAX_PROJECTS_PER_PAGE } from '@/services/response-budget.js';
 import { normalizeSectorNames, normalizeThemeNames } from './normalize-sector-names.js';
 import { toWdiIso2 } from './portfolio-country-codes.js';
 import type {
+  Observation,
   ProjectEvaluation,
   ProjectRatings,
   ProjectSector,
@@ -96,6 +97,8 @@ const PROJECT_FIELDS = [
   'parentprojid',
   'isr_ratings',
   'ieg_ratings',
+  'icr_ratings',
+  'financers',
   'projectfinancialtype',
   'major_sectors',
   'project_abstract',
@@ -322,12 +325,44 @@ function plainText(value: string | null | undefined): string | null {
   return text === '' ? null : text;
 }
 
+const calendar = z.iso.date();
+
+function projectDate(value: string | null | undefined): string | null {
+  if (!value) return null;
+  return calendar.safeParse(toCalendarDate(value.trim())).data ?? null;
+}
+
+/** Completion can disagree with both supervision and the later IEG evaluation. */
+function completionRating(raw: RawProject): ProjectSummary['completionRating'] {
+  const outcomes = new Set<string>();
+  let ratedOn: string | null = null;
+  for (const entry of raw.icr_ratings ?? []) {
+    const outcome = entry.outratingind?.trim();
+    if (!outcome) continue;
+    outcomes.add(outcome);
+    const date = projectDate(entry.value);
+    if (date && (!ratedOn || date > ratedOn)) ratedOn = date;
+  }
+  return outcomes.size ? { outcome: [...outcomes], ratedOn } : null;
+}
+
+function observation(
+  point: NonNullable<RawProject['indicators']>[number]['Baseline'],
+): Observation {
+  return {
+    value: point?.Value ?? null,
+    date: projectDate(point?.Date),
+    comment: point?.Comment ?? null,
+  };
+}
+
 function normalizeProject(
   raw: RawProject,
   {
     includeAbstract,
     includeThemes,
-  }: Pick<ProjectSearchOptions, 'includeAbstract' | 'includeThemes'>,
+    includeResults,
+  }: Pick<ProjectSearchOptions, 'includeAbstract' | 'includeThemes' | 'includeResults'>,
 ): ProjectSummary {
   const id = raw.id ?? '';
   return {
@@ -354,6 +389,23 @@ function normalizeProject(
     parentProjectId: raw.parentprojid ?? null,
     ratings: projectRatings(raw),
     evaluation: projectEvaluation(raw),
+    completionRating: completionRating(raw),
+    financiers: (raw.financers ?? []).map((source) => ({
+      name: source.fincrname?.trim() || null,
+      type: source.projectfinancialtype?.trim() || null,
+      amountUsd: toAmount(source.fincr_usd_amt),
+    })),
+    loans: null,
+    results: includeResults
+      ? (raw.indicators ?? []).map((indicator) => ({
+          name: indicator.Name ?? null,
+          type: indicator.Type ?? null,
+          subtype: indicator.Subtype ?? null,
+          baseline: observation(indicator.Baseline),
+          current: observation(indicator.Current),
+          target: observation(indicator.Target),
+        }))
+      : null,
     majorSectors: majorSectorNames(raw),
     sectors: projectSectors(raw),
     themes: includeThemes ? projectThemes(raw) : null,
@@ -367,6 +419,7 @@ function normalizeProject(
 /** Query parameters the `/projects` endpoint filters on, already joined for multi-value. */
 type ProjectsFilters = {
   countrycode_exact?: string;
+  id?: string;
   enddate?: string;
   esrc_ovrl_risk_rate_exact?: string;
   parentprojid_exact?: string;
@@ -397,6 +450,8 @@ export type ProjectSearchOptions = {
   /** Financing windows (`IBRD`, `IDA`, `Grants`, `Other`), combined as OR. */
   financialTypes: string[];
   includeAbstract: boolean;
+  includeResults?: boolean;
+  projectIds?: readonly string[];
   /** Read each project's `theme_list` into `themes`; null on every row otherwise. */
   includeThemes: boolean;
   page: number;
@@ -579,6 +634,7 @@ export class ProjectsService {
         : undefined;
 
     const filters: ProjectsFilters = {
+      ...(opts.projectIds?.length && { id: opts.projectIds.join(MULTI_VALUE_SEPARATOR) }),
       ...(opts.query !== undefined && { qterm: opts.query }),
       ...(countryFilter !== undefined && { countrycode_exact: countryFilter }),
       ...(opts.statuses.length > 0 && {
@@ -627,7 +683,7 @@ export class ProjectsService {
 
     const { raw, total } = await this.fetchPage(
       {
-        fields: includeThemes ? `${PROJECT_FIELDS},theme_list` : PROJECT_FIELDS,
+        fields: `${PROJECT_FIELDS}${includeThemes ? ',theme_list' : ''}${opts.includeResults ? ',indicators' : ''}`,
         filters,
         offset,
         rows,

@@ -11,31 +11,18 @@ import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils
 import { pagePastEndNotice } from '@/mcp-server/tools/page-past-end-notice.js';
 import { pageSizeReducedNotice } from '@/mcp-server/tools/page-size-reduced-notice.js';
 import { perPageInput, resolvePerPage } from '@/mcp-server/tools/per-page.js';
-import {
-  CALL_DEADLINE_MS,
-  isCallDeadlineExceeded,
-  withCallDeadline,
-} from '@/services/call-deadline.js';
+import { withCallDeadline } from '@/services/call-deadline.js';
+import { enrichProjectLoans } from '@/services/finances/project-loans.js';
+import { MAX_PROJECT_IDS, normalizeProjectIds } from '@/services/project-ids.js';
 import {
   normalizeSectorNames,
   normalizeThemeNames,
 } from '@/services/projects/normalize-sector-names.js';
-import { toPortfolioCode } from '@/services/projects/portfolio-country-codes.js';
 import { getProjectsService } from '@/services/projects/projects-service.js';
+import { resolvePortfolioCountries } from '@/services/projects/resolve-portfolio-countries.js';
+import { isExclusionOnlyQuery, normalizeQuery } from '@/services/projects/search-query.js';
+import type { Observation } from '@/services/projects/types.js';
 import { MAX_PROJECTS_PER_PAGE } from '@/services/response-budget.js';
-import { splitCountryCodes } from '@/services/worldbank/identifiers.js';
-import { getWorldBankApiService } from '@/services/worldbank/worldbank-service.js';
-
-/**
- * The Projects API keys countries on a two-character code — ISO2 for an
- * individual economy (a legacy code for four of them), and a World Bank regional
- * code such as `3W` for a multi-country operation. Every other tool on this
- * server takes ISO3 too, so a three-character code is resolved through the World
- * Bank country index before the request; sent as-is it would come back as a
- * plain zero-hit rather than an error. Digits are accepted because the regional
- * codes carry them: 34 of the 218 codes the portfolio uses are not two letters.
- */
-const COUNTRY_CODE = /^[A-Za-z0-9]{2,3}$/;
 
 /** Statuses the portfolio publishes. Every project carries exactly one. */
 const PROJECT_STATUSES = ['Active', 'Closed', 'Dropped', 'Pipeline'] as const;
@@ -70,176 +57,6 @@ const ES_RISK_RATINGS = ['H', 'S', 'M', 'L'] as const;
 const PROJECT_ID = /^\s*(?:[Pp][0-9]{6}\s*)?$/;
 const CALENDAR_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-/**
- * Straighten curly double quotes (`“`, `”`) only when they form balanced pairs
- * outside straight quotes (`"..."`). Single-pass O(n) scan so worst-case inputs
- * cannot backtrack, and unpaired/mixed curly quotes (such as `"27” solar"`,
- * `27” monitor`, `“a "b" c”`, or `“unmatched`) stay untouched rather than
- * introducing an odd straight-quote count upstream.
- */
-function straightenBalancedCurlyQuotes(raw: string): string {
-  if (!raw.includes('\u201c') && !raw.includes('\u201d')) return raw;
-
-  const chars: string[] = new Array(raw.length);
-  let inStraight = false;
-  let openCurlyIndex = -1;
-
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i] as string;
-    chars[i] = ch;
-
-    if (inStraight) {
-      if (ch === '\\' && i + 1 < raw.length) {
-        i++;
-        chars[i] = raw[i] as string;
-      } else if (ch === '"') {
-        inStraight = false;
-      }
-      continue;
-    }
-
-    if (ch === '"') {
-      openCurlyIndex = -1;
-      inStraight = true;
-    } else if (ch === '\u201c') {
-      openCurlyIndex = i;
-    } else if (ch === '\u201d' && openCurlyIndex !== -1) {
-      chars[openCurlyIndex] = '"';
-      chars[i] = '"';
-      openCurlyIndex = -1;
-    }
-  }
-
-  return chars.join('');
-}
-
-/**
- * Normalize caller query text before sending it to the Projects API:
- * 1. Straighten balanced curly double-quote pairs outside straight quotes and
- *    curly apostrophes everywhere first so `“solar wind”~5` retains its phrase
- *    proximity operator without breaking queries such as `"27” solar"`.
- * 2. Replace `?`, `:`, `^`, and any `~` not directly after `"` with a space
- *    (never backslash-escape: `solar\:wind` answers HTTP 400), then collapse
- *    whitespace and trim.
- */
-function normalizeQuery(raw: string): string {
-  return straightenBalancedCurlyQuotes(raw)
-    .replaceAll('\u2018', "'")
-    .replaceAll('\u2019', "'")
-    .replace(/[?:^]|(?<!")~/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/** Advance past a double-quoted span starting at `start`, honoring backslash escapes. */
-function skipQuoted(query: string, start: number): number {
-  let i = start + 1;
-  while (i < query.length) {
-    if (query[i] === '\\' && i + 1 < query.length) {
-      i += 2;
-      continue;
-    }
-    if (query[i] === '"') return i + 1;
-    i++;
-  }
-  return i;
-}
-
-/**
- * True when a normalized query consists solely of excluded clauses (`NOT ...`
- * or `-...`, including parenthesized or quoted exclusions) with no positive
- * term. Single-pass linear scanner so worst-case inputs cannot backtrack.
- */
-function isExclusionOnlyQuery(query: string): boolean {
-  const len = query.length;
-  let i = 0;
-  let sawExclusion = false;
-  let negateNext = false;
-  let negDepth = 0;
-  const negStack: boolean[] = [];
-
-  while (i < len) {
-    const ch = query[i] as string;
-    if (ch <= ' ') {
-      i++;
-      continue;
-    }
-
-    if (negDepth > 0) {
-      if (ch === '"') {
-        i = skipQuoted(query, i);
-      } else if (ch === '(') {
-        negStack.push(false);
-        i++;
-      } else if (ch === ')') {
-        if (negStack.pop()) negDepth--;
-        i++;
-      } else {
-        i++;
-      }
-      continue;
-    }
-
-    if (ch === '(') {
-      negStack.push(negateNext);
-      if (negateNext) {
-        negDepth++;
-        sawExclusion = true;
-      }
-      negateNext = false;
-      i++;
-      continue;
-    }
-
-    if (ch === ')') {
-      if (negStack.pop()) negDepth--;
-      negateNext = false;
-      i++;
-      continue;
-    }
-
-    if (ch === '"') {
-      i = skipQuoted(query, i);
-      // Consume any attached proximity suffix such as `~5`.
-      while (i < len) {
-        const next = query[i] as string;
-        if (next <= ' ' || next === '(' || next === ')') break;
-        i++;
-      }
-      if (!negateNext) return false;
-      sawExclusion = true;
-      negateNext = false;
-      continue;
-    }
-
-    if (ch === '-' && i + 1 < len && (query[i + 1] as string) > ' ') {
-      negateNext = true;
-      i++;
-      continue;
-    }
-
-    const start = i;
-    while (i < len) {
-      const next = query[i] as string;
-      if (next <= ' ' || next === '(' || next === ')' || next === '"') break;
-      i++;
-    }
-    const token = query.slice(start, i);
-    if (token === 'NOT') {
-      negateNext = true;
-    } else if (token === 'AND' || token === 'OR') {
-      negateNext = false;
-    } else if (negateNext) {
-      sawExclusion = true;
-      negateNext = false;
-    } else {
-      return false;
-    }
-  }
-
-  return sawExclusion;
-}
-
 const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 
 /**
@@ -256,13 +73,33 @@ function isCalendarDate(value: string): boolean {
   return day >= 1 && day <= lastDay;
 }
 
+const observation = z.object({
+  value: z.string().nullable().describe('Published value, including text.'),
+  date: z.string().nullable().describe('YYYY-MM-DD.'),
+  comment: z.string().nullable().describe('Report comment.'),
+});
+
+const show = (value: string | null) => escapeMarkdownInline(value ?? 'null');
+const renderPoint = (point: Observation) =>
+  `value ${show(point.value)} · date ${show(point.date)} · comment ${show(point.comment)}`;
+
 export const worldbankSearchProjects = tool('worldbank_search_projects', {
   title: 'Search World Bank Projects',
   description:
     'Search World Bank loans, credits, and grants by text, country, region, status, sector, theme, financing windows, board date, risk rating, or parent project. Returns borrower, implementing agency, cost and commitment in USD, and portfolio details. For active climate adaptation projects, pass theme: ["Adaptation"], status: ["Active"]. Prefer sector or theme over incidental text matches. For education commitments, start with sector: ["Primary Education", "Secondary Education", "Tertiary Education"]; see sectors[].name. Filters combine by AND. For development statistics, use worldbank_search_indicators and worldbank_get_data.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  inputAliases: { limit: 'per_page' },
+  inputAliases: { limit: 'per_page', country: 'countries', country_codes: 'countries' },
   input: z.object({
+    project_ids: z
+      .array(
+        z
+          .string()
+          .regex(/^\s*[Pp][0-9]{6}\s*$/)
+          .describe('Project ID.'),
+      )
+      .max(MAX_PROJECT_IDS)
+      .optional()
+      .describe('Exact IDs (P146330), OR within list. Page defaults to distinct ID count.'),
     query: z
       .string()
       .optional()
@@ -271,14 +108,14 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       ),
     countries: z
       .union([
-        z.string().describe('One code, or several separated by commas, semicolons, or pipes.'),
         z
-          .array(z.string())
-          .describe('Codes; an element holding several separated codes is split too.'),
+          .string()
+          .describe('One name or code, or several separated by commas, semicolons, or pipes.'),
+        z.array(z.string()).describe('Names and codes. A delimited element is split too.'),
       ])
       .optional()
       .describe(
-        'Borrowing economies by ISO3 or ISO2 code (BRA or BR), or World Bank regional codes for multi-country operations (3W Western and Central Africa, 3E Eastern and Southern Africa, 4E East Asia and Pacific); 3A is the pre-split Africa code, on closed and dropped operations only. Several codes combine as OR. Yemen, DR Congo, West Bank and Gaza, and Timor-Leste are searched under their legacy portfolio codes (RY, ZR, GZ, TP), also accepted as sent. WDI aggregates (SSF, WLD) are rejected: use region. Omit for every country.',
+        'Borrowing economies by name, ISO3 or ISO2 code (BRA or BR), or World Bank regional codes for multi-country operations (3W Western and Central Africa, 3E Eastern and Southern Africa, 4E East Asia and Pacific); 3A is the pre-split Africa code, on closed and dropped operations only. Several codes combine as OR. Yemen, DR Congo, West Bank and Gaza, and Timor-Leste are searched under their legacy portfolio codes (RY, ZR, GZ, TP), also accepted as sent. WDI aggregates (SSF, WLD) are rejected: use region. Omit for every country.',
       ),
     status: z
       .array(z.enum(PROJECT_STATUSES))
@@ -290,7 +127,7 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       .array(z.string())
       .optional()
       .describe(
-        'Sub-sector names as rows list them in sectors[].name, such as Primary Education or FY17 - Social Protection, not majorSectors names or sector codes. Each name matches in its bare and FY17 - spellings; several combine as OR. A project matches at any share, so weight a sector total by sectors[].percent. Unknown names match nothing; a name must be nonblank with no caret.',
+        'Sub-sector names as rows list them in sectors[].name, such as Primary Education or FY17 - Social Protection, not majorSectors names or sector codes. Matching is case-sensitive. Each name matches in its bare and FY17 - spellings; several combine as OR. A project matches at any share, so weight a sector total by sectors[].percent. Unknown names match nothing; a name must be nonblank with no caret.',
       ),
     theme: z
       .array(z.string())
@@ -343,6 +180,16 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       ])
       .optional()
       .describe('Latest board approval date, inclusive: a real calendar day.'),
+    include_results: z
+      .boolean()
+      .default(false)
+      .describe('Include results frameworks. Large, and current values may predate closure.'),
+    include_loans: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Add Finances One IBRD loans and IDA credits, excluding trust funds. Exchange rates can push disbursements above principal.',
+      ),
     include_abstract: z
       .boolean()
       .default(false)
@@ -437,7 +284,10 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
               .string()
               .nullable()
               .describe('Published risk code used by es_risk_rating.'),
-            parentProjectId: z.string().nullable().describe('Parent project ID as published.'),
+            parentProjectId: z
+              .string()
+              .nullable()
+              .describe('Look up this parent with project_ids.'),
             ratings: z
               .object({
                 implementationProgress: z
@@ -463,6 +313,66 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
               .describe(
                 'Independent Evaluation Group (IEG) closing evaluation, latest by date; null when none is published.',
               ),
+            completionRating: z
+              .object({
+                outcome: z
+                  .array(z.string())
+                  .describe(
+                    'Distinct source labels. Substantial can disagree with the completion report.',
+                  ),
+                ratedOn: z.string().nullable().describe('Latest outcome date.'),
+              })
+              .nullable()
+              .describe('Bank completion rating. Prefer independent evaluation when available.'),
+            financiers: z
+              .array(
+                z
+                  .object({
+                    name: z.string().nullable().describe('Contributor.'),
+                    type: z.string().nullable().describe('Source category.'),
+                    amountUsd: z
+                      .number()
+                      .nullable()
+                      .describe('Planned USD, sometimes zero despite positive local funding.'),
+                  })
+                  .describe('Financing source.'),
+              )
+              .describe('Planned amounts may differ from cost.'),
+            loans: z
+              .array(
+                z
+                  .object({
+                    loanNumber: z.string().describe('Loan or credit ID.'),
+                    lender: z.enum(['IBRD', 'IDA']).describe('Lender.'),
+                    status: z.string().nullable().describe('Loan status.'),
+                    principal: z.number().nullable().describe('Original USD.'),
+                    disbursed: z.number().nullable().describe('Disbursed USD.'),
+                    undisbursed: z.number().nullable().describe('Undisbursed USD.'),
+                    cancelled: z.number().nullable().describe('Cancelled USD.'),
+                    commitmentCurrency: z.string().nullable().describe('Commitment currency.'),
+                    closingDate: z.string().nullable().describe('Latest closing date.'),
+                    lastDisbursementDate: z.string().nullable().describe('Last payment date.'),
+                    asOf: z.string().nullable().describe('Period end.'),
+                  })
+                  .describe('Finances One record.'),
+              )
+              .nullable()
+              .describe('Null unless requested and both lenders checked.'),
+            results: z
+              .array(
+                z
+                  .object({
+                    name: z.string().nullable().describe('Indicator.'),
+                    type: z.string().nullable().describe('Indicator type.'),
+                    subtype: z.string().nullable().describe('Breakdown or supplement.'),
+                    baseline: observation.describe('Baseline.'),
+                    current: observation.describe('Last reported.'),
+                    target: observation.describe('Target.'),
+                  })
+                  .describe('Results indicator.'),
+              )
+              .nullable()
+              .describe('Null unless requested, empty if unpublished.'),
             majorSectors: z
               .array(z.string())
               .describe(
@@ -532,6 +442,9 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
   enrichment: {
     appliedFilters: z
       .object({
+        projectIds: z.array(z.string()).optional().describe('Exact IDs.'),
+        includeResults: z.boolean().describe('Results requested.'),
+        includeLoans: z.boolean().describe('Loan lookup requested.'),
         query: z.string().optional().describe('Query applied.'),
         countries: z
           .string()
@@ -591,6 +504,9 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
        */
       render: (filters) =>
         `**Applied Filters:** ${[
+          ...(filters.projectIds
+            ? [`project_ids=${filters.projectIds.map(escapeMarkdownInline).join(', ')}`]
+            : []),
           ...(filters.query === undefined ? [] : [`query=${escapeMarkdownInline(filters.query)}`]),
           ...(filters.countries === undefined
             ? []
@@ -624,6 +540,8 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
             : [`approved_to=${escapeMarkdownInline(filters.approvedTo)}`]),
           `include_abstract=${filters.includeAbstract}`,
           `include_themes=${filters.includeThemes}`,
+          `include_results=${filters.includeResults}`,
+          `include_loans=${filters.includeLoans}`,
           `page=${filters.page}`,
           `per_page=${filters.perPage}${filters.requestedPerPage === undefined ? '' : ` (requested ${filters.requestedPerPage})`}`,
         ].join(', ')}`,
@@ -650,9 +568,10 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     },
     {
       reason: 'invalid_country_code',
+      thrownBy: 'service',
       severity: 'notice',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A country code is malformed, unknown, or a WDI aggregate, or countries holds only separators.',
+      when: 'A country name or code is malformed, unknown, or a WDI aggregate, or countries holds only separators.',
       recovery:
         'Pass each economy by an ISO3 or ISO2 code worldbank_list_countries lists, or a World Bank regional code such as 3W for multi-country operations. For every project in a region, drop the aggregate code and set the region filter instead.',
     },
@@ -713,7 +632,9 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
      * budget, never one each.
      */
     const call = withCallDeadline(ctx);
-    const codes = input.countries === undefined ? [] : splitCountryCodes(input.countries);
+    const projectIds = input.project_ids?.length
+      ? normalizeProjectIds(input.project_ids)
+      : undefined;
     const statuses = input.status ?? [];
     const regions = input.region ?? [];
     const sectors = normalizeSectorNames(input.sector ?? []);
@@ -727,33 +648,6 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     const approvedFrom = input.approved_from || undefined;
     const approvedTo = input.approved_to || undefined;
 
-    /**
-     * Checked here rather than on the schema so each failure carries a reason and
-     * a recovery hint; a schema refinement would reject with neither. A blank
-     * value reads as no country filter, for form-based clients, but one made only
-     * of separators is refused: sent on as no filter it would search every country.
-     */
-    const nonBlank = [input.countries ?? []].flat().filter((value) => value.trim());
-    if (codes.length === 0 && nonBlank.length > 0) {
-      throw ctx.fail(
-        'invalid_country_code',
-        `countries ${nonBlank.map((value) => `"${value}"`).join(', ')} names no country code, only separators (commas, semicolons, or pipes).`,
-        {
-          recovery: {
-            hint: 'List at least one ISO3, ISO2, or World Bank regional code, or omit countries to search every country.',
-          },
-          invalidCodes: nonBlank,
-        },
-      );
-    }
-    const malformedCodes = codes.filter((code) => !COUNTRY_CODE.test(code));
-    if (malformedCodes.length > 0) {
-      throw ctx.fail(
-        'invalid_country_code',
-        `Country code(s) "${malformedCodes.join(', ')}" must be two or three letters or digits: an economy's ISO3 or ISO2 code (BRA, BR) or a World Bank regional code for a multi-country operation (3W, 4E).`,
-        { invalidCodes: malformedCodes },
-      );
-    }
     for (const [field, value] of [
       ['approved_from', approvedFrom],
       ['approved_to', approvedTo],
@@ -803,77 +697,10 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
       );
     }
 
-    /**
-     * A three-character code resolves through the World Bank country index to
-     * the economy's ISO2 code. The index is read only when such a code is
-     * present, so a search already in two-character codes never depends on the
-     * Indicators API. A WDI aggregate resolves too, but the portfolio lists
-     * operations by economy — the ISO2 codes of WLD, EAP, ECA, and SAS (1W, 4E,
-     * 7E, 8S) are regional codes that select multi-country operations only, 18
-     * for 8S against 2,371 for the South Asia region — so it is rejected rather
-     * than mapped. An index that fails to load is reported as the upstream
-     * failure it is, naming the listing, and one still loading when the call
-     * deadline passes as the timeout it is; a cancellation of this call is the
-     * caller's and propagates untouched.
-     */
-    const lookups = await Promise.all(
-      codes.map((code) =>
-        code.length === 3 ? getWorldBankApiService().lookupCountry(code, call) : undefined,
-      ),
-    ).catch((err: unknown) => {
-      if (ctx.signal.aborted) throw err;
-      if (isCallDeadlineExceeded(err)) {
-        const hint = (err.data?.recovery as { hint?: string } | undefined)?.hint;
-        throw ctx.fail(
-          'upstream_timeout',
-          `The World Bank Indicators API country listing, which resolves an ISO3 code to the code the portfolio keys on, did not load within the call's ${CALL_DEADLINE_MS / 1000} s deadline.`,
-          {
-            ...err.data,
-            recovery: {
-              hint: `${hint ? `${hint} ` : ''}Passing each economy by its ISO2 code needs no country-listing lookup.`,
-            },
-          },
-          { cause: err },
-        );
-      }
-      throw ctx.fail(
-        'upstream_unavailable',
-        'The World Bank Indicators API country listing, which resolves an ISO3 code to the code the portfolio keys on, could not be loaded.',
-        {
-          ...(err instanceof McpError &&
-            err.data?.status !== undefined && { status: err.data.status }),
-          recovery: {
-            hint: 'Retry the same search once; if it keeps failing, pass each economy by its ISO2 code, which needs no country-listing lookup.',
-          },
-        },
-        { cause: err },
-      );
-    });
-    const unknownCodes = codes.filter((code, index) => code.length === 3 && !lookups[index]);
-    const aggregateCodes = codes.filter((_code, index) => lookups[index]?.isAggregate);
-    if (unknownCodes.length > 0 || aggregateCodes.length > 0) {
-      const causes = [
-        ...(unknownCodes.length > 0
-          ? [
-              `No economy in the World Bank country index has the code(s) "${unknownCodes.join(', ')}".`,
-            ]
-          : []),
-        ...(aggregateCodes.length > 0
-          ? [
-              `"${aggregateCodes.join(', ')}" ${aggregateCodes.length === 1 ? 'is a WDI aggregate, not an economy' : 'are WDI aggregates, not economies'}: the lending portfolio lists operations by economy, with a regional code only for multi-country operations.`,
-            ]
-          : []),
-      ];
-      throw ctx.fail('invalid_country_code', causes.join(' '), {
-        invalidCodes: [...unknownCodes, ...aggregateCodes],
-      });
-    }
-    /** Each code as the portfolio keys it: ISO3 resolved to ISO2, then the legacy table. */
-    const countryCodes = [
-      ...new Set(
-        codes.map((code, index) => toPortfolioCode((lookups[index]?.iso2 ?? code).toUpperCase())),
-      ),
-    ];
+    const { codes: countryCodes, notices } = await resolvePortfolioCountries(
+      input.countries ?? [],
+      call,
+    );
 
     ctx.log.info('Searching World Bank projects', {
       query,
@@ -885,7 +712,11 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     });
 
     const pageSize = resolvePerPage(
-      { tool: 'worldbank_search_projects', cap: MAX_PROJECTS_PER_PAGE, perPage: input.per_page },
+      {
+        tool: 'worldbank_search_projects',
+        cap: MAX_PROJECTS_PER_PAGE,
+        perPage: input.per_page ?? projectIds?.length,
+      },
       ctx,
     );
     let result: Awaited<ReturnType<ReturnType<typeof getProjectsService>['searchProjects']>>;
@@ -903,6 +734,8 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
           ...(parentProjectId !== undefined && { parentProjectId }),
           ...(approvedFrom !== undefined && { approvedFrom }),
           ...(approvedTo !== undefined && { approvedTo }),
+          ...(projectIds && { projectIds }),
+          includeResults: input.include_results,
           includeAbstract: input.include_abstract,
           includeThemes: input.include_themes,
           page: input.page,
@@ -945,6 +778,9 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
         ...(parentProjectId !== undefined && { parentProjectId }),
         ...(approvedFrom !== undefined && { approvedFrom }),
         ...(approvedTo !== undefined && { approvedTo }),
+        ...(projectIds && { projectIds }),
+        includeResults: input.include_results,
+        includeLoans: input.include_loans,
         includeAbstract: input.include_abstract,
         includeThemes: input.include_themes,
         page: input.page,
@@ -954,13 +790,44 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
     });
     ctx.enrich({ totalCount: result.total, currentPage: result.page, totalPages: result.pages });
 
-    const notices: string[] = [];
+    if (input.include_loans && result.projects.length) {
+      const failed = await enrichProjectLoans(result.projects, call);
+      if (failed.length)
+        notices.push(
+          `Finances One could not confirm both lenders for ${failed.join(', ')}. Loans are null for those projects. Retry with include_loans.`,
+        );
+    }
+    const otherFilters = [
+      ...(query === undefined ? [] : ['query']),
+      ...(statuses.length > 0 ? ['status'] : []),
+      ...(regions.length > 0 ? ['region'] : []),
+      ...(sectors.length > 0 ? ['sector'] : []),
+      ...(themes.length > 0 ? ['theme'] : []),
+      ...(financialTypes.length > 0 ? ['financial_type'] : []),
+      ...(esRiskRatings.length > 0 ? ['es_risk_rating'] : []),
+      ...(parentProjectId === undefined ? [] : ['parent_project_id']),
+      ...(approvedFrom === undefined ? [] : ['approved_from']),
+      ...(approvedTo === undefined ? [] : ['approved_to']),
+    ];
+    if (projectIds) {
+      if (projectIds.length > result.total) {
+        const matched = new Set(result.projects.map((row) => row.id));
+        const missing =
+          matched.size === result.total
+            ? projectIds.filter((id) => !matched.has(id)).join(', ')
+            : `${projectIds.length - result.total} of ${projectIds.length}`;
+        notices.push(
+          `Unmatched project IDs: ${missing}.${countryCodes.length || otherFilters.length ? ' Other filters may exclude these projects.' : ''}`,
+        );
+      }
+      otherFilters.push('project_ids');
+    }
     if (result.total === 0) {
       // How to check each name filter in force; both match only names the rows list.
       const nameAdvice = [
         ...(sectors.length > 0
           ? [
-              ' The sector filter matches the sub-sector names rows list in sectors[].name exactly, in bare and FY17 - spellings, not the majorSectors names. Check each name against sectors[].name on a search without the filter, or remove the sector filter and retry.',
+              ' The sector filter matches the sub-sector names rows list in sectors[].name exactly, case included, in bare and FY17 - spellings, not the majorSectors names. Check each name against sectors[].name on a search without the filter, or remove the sector filter and retry.',
             ]
           : []),
         ...(themes.length > 0
@@ -982,18 +849,6 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
        * probe failed; either way the generic branch claims nothing about them.
        */
       const codeList = countryCodes.join(', ');
-      const otherFilters = [
-        ...(query === undefined ? [] : ['query']),
-        ...(statuses.length > 0 ? ['status'] : []),
-        ...(regions.length > 0 ? ['region'] : []),
-        ...(sectors.length > 0 ? ['sector'] : []),
-        ...(themes.length > 0 ? ['theme'] : []),
-        ...(financialTypes.length > 0 ? ['financial_type'] : []),
-        ...(esRiskRatings.length > 0 ? ['es_risk_rating'] : []),
-        ...(parentProjectId === undefined ? [] : ['parent_project_id']),
-        ...(approvedFrom === undefined ? [] : ['approved_from']),
-        ...(approvedTo === undefined ? [] : ['approved_to']),
-      ];
 
       if (result.countryOnlyTotal === 0) {
         notices.push(
@@ -1102,6 +957,10 @@ export const worldbankSearchProjects = tool('worldbank_search_projects', {
         `- **esRiskRating:** ${escapeMarkdownInline(project.esRiskRating ?? 'null')} | **parentProjectId:** ${escapeMarkdownInline(project.parentProjectId ?? 'null')}`,
         `- **ratings:** ${formatRatings(project.ratings)}`,
         `- **evaluation:** ${formatEvaluation(project.evaluation)}`,
+        `- **completionRating:** ${project.completionRating ? `outcome ${project.completionRating.outcome.map(escapeMarkdownInline).join(', ')} · ratedOn ${show(project.completionRating.ratedOn)}` : 'null'}`,
+        `- **financiers:** ${project.financiers.map((f) => `${show(f.name)} (${show(f.type)} · ${f.amountUsd} USD)`).join('; ') || 'none'}`,
+        `- **loans:** ${project.loans === null ? 'null' : project.loans.map((l) => `${show(l.lender)} ${show(l.loanNumber)} · ${show(l.status)} · principal ${l.principal} USD · disbursed ${l.disbursed} USD · undisbursed ${l.undisbursed} USD · cancelled ${l.cancelled} USD · commitmentCurrency ${show(l.commitmentCurrency)} · closingDate ${show(l.closingDate)} · lastDisbursementDate ${show(l.lastDisbursementDate)} · asOf ${show(l.asOf)}`).join('; ') || 'none'}`,
+        `- **results:** ${project.results === null ? 'null' : project.results.map((i) => `${show(i.name)} (${show(i.type)} · ${show(i.subtype)}) · baseline ${renderPoint(i.baseline)} · current ${renderPoint(i.current)} · target ${renderPoint(i.target)}`).join('\n  - ') || 'none'}`,
         // Major-sector names carry commas too (Agriculture, Fishing and Forestry).
         `- **majorSectors:** ${project.majorSectors.map(escapeMarkdownInline).join('; ') || 'none'}`,
         `- **sectors:** ${project.sectors.map(sector).join('; ') || 'none'}`,

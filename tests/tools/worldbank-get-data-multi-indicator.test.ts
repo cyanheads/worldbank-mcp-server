@@ -1557,7 +1557,7 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
     },
   );
 
-  it('keeps homogeneous multi-page servePage reads with explicit frequency to one data request per page', async () => {
+  it('checks a bounded homogeneous series once, then serves filtered pages from cache', async () => {
     const dataUrls: URL[] = [];
     const pageRows = (indId: string, indName: string, year: number, count: number) =>
       Array.from({ length: count }, (_, i) => {
@@ -1620,13 +1620,16 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
         return Response.json([
           {
             page,
-            pages: 20,
+            pages: Math.ceil(952 / perPage),
             per_page: perPage,
             total: 952,
             sourceid: null,
             lastupdated: '2026-12-09',
           },
-          pageRows('CPTOTSAXN', 'CPI Price, seas. adj.,,,', page === 1 ? 2026 : 2022, perPage),
+          [
+            ...pageRows('CPTOTSAXN', 'CPI', 2026, 476),
+            ...pageRows('NYGDPMKTPSAKD', 'GDP', 2026, 476),
+          ].slice((page - 1) * perPage, page * perPage),
         ]);
       }
       throw new Error(`unmocked: ${url}`);
@@ -1642,10 +1645,20 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
         per_page: 50,
       });
       expect(res.isError).toBeFalsy();
-      expect(dataUrls).toHaveLength(1);
-      expect(dataUrls[0]?.searchParams.get('date')).toBe('1900M01:2100M12');
-      expect(dataUrls[0]?.searchParams.get('page')).toBe(String(page));
-      expect(dataUrls[0]?.searchParams.get('per_page')).toBe('50');
+      expect(
+        dataUrls.map((url) => [
+          url.searchParams.get('date'),
+          url.searchParams.get('page'),
+          url.searchParams.get('per_page'),
+        ]),
+      ).toEqual(
+        page === 1
+          ? [
+              ['1900M01:2100M12', '1', '50'],
+              ['1900M01:2100M12', '1', '20000'],
+            ]
+          : [],
+      );
       const sc = res.structuredContent as {
         sourceId?: string;
         totalCount: number;
@@ -2103,7 +2116,7 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
     expect(scB.data).toHaveLength(20);
     expect(scB.data.every((r) => r.indicatorId === 'BIG.A' && r.date.includes('M'))).toBe(true);
 
-    // Subcase C: page 1 already covers EVERY requested indicator and NONE match -> frequencyUnsupported (0 total, plural notice).
+    // Even seeing every indicator on one page cannot rule out matching periods on later pages.
     dataUrls.length = 0;
     page1Mode = 'all-inds-annual';
     const allUnsupported = await runToolContract(worldbankGetData, {
@@ -2116,11 +2129,10 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
     expect(allUnsupported.isError).toBeFalsy();
     expect(dataUrls).toHaveLength(1);
     expect(allUnsupported.structuredContent).toMatchObject({
-      totalCount: 0,
-      totalPages: 1,
+      totalCount: 25_000,
+      totalPages: 500,
       data: [],
-      notice:
-        '"BIG.A", "BIG.B" publish no monthly periods — only annual ones — so frequency "monthly" has nothing to return. Use frequency "annual", or omit frequency.',
+      notice: expect.stringContaining('No monthly observations appeared on page 1 of 500'),
     });
   });
 
@@ -2281,7 +2293,7 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
       notice: expect.stringContaining('frequency "monthly"'),
     });
     expect((stdSingleton.structuredContent as { notice?: string }).notice).toContain(
-      'these series',
+      "mrnev=1 for each country's latest non-empty value. If these series",
     );
     expect((stdSingleton.structuredContent as { notice?: string }).notice).not.toContain(
       'No observations returned for USA',
@@ -2787,6 +2799,16 @@ describe('worldbank_get_data multi-indicator support (#119)', () => {
     }
     expect(totalRowsWalked).toBe(36);
     expect(seenS34.size).toBe(36);
+    initWorldBankApiService({} as never, createInMemoryStorage());
+    const cold = await runToolContract(worldbankGetData, {
+      indicator_id: '1.1_YOUTH.LITERACY.RATE;2.1_PRE.PRIMARY.GER',
+      countries: 'KEN',
+      frequency: 'annual',
+      page: 3,
+      per_page: 10,
+    });
+    expect(cold.structuredContent).toMatchObject({ totalCount: 36, totalPages: 4 });
+    expect((cold.structuredContent as { data: { date: string }[] }).data[0]?.date).toBe('2010');
   });
 
   it('bounds the filtered-series cache by MAX_ENTRIES (LRU), TTL expiry, and MAX_BYTES, and still rejects dimension_value', async () => {

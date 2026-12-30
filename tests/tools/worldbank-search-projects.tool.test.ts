@@ -54,6 +54,10 @@ const project = {
     ratedOn: string | null;
   } | null,
   evaluation: null as { outcome: string | null; evaluatedOn: string | null } | null,
+  completionRating: null,
+  financiers: [],
+  loans: null,
+  results: null,
   majorSectors: ['Public Administration', 'Education'],
   sectors: [
     {
@@ -135,12 +139,9 @@ function textOf(result: { content: Array<{ type: string; text?: string }> }) {
   return result.content.map((block) => block.text ?? '').join('\n');
 }
 
-async function loadTool() {
-  const { worldbankSearchProjects } = await import(
-    '@/mcp-server/tools/definitions/worldbank-search-projects.tool.js'
-  );
-  return worldbankSearchProjects;
-}
+const { worldbankSearchProjects: tool } = await import(
+  '@/mcp-server/tools/definitions/worldbank-search-projects.tool.js'
+);
 
 describe('worldbankSearchProjects', () => {
   beforeEach(() => {
@@ -151,7 +152,6 @@ describe('worldbankSearchProjects', () => {
 
   it('passes normalized sector names and echoes them on both surfaces', async () => {
     const search = await stubService({ projects: [project], total: 77, pages: 8, page: 2 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       sector: ['FY17 - Social Protection', 'Social Protection', ' Primary Education '],
       region: ['South Asia'],
@@ -175,7 +175,6 @@ describe('worldbankSearchProjects', () => {
 
   it('offers an actionable notice when a sector name has no matches', async () => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { sector: ['Invented Sector'] });
     expect(result.structuredContent).toMatchObject({
       appliedFilters: { sector: ['Invented Sector'] },
@@ -187,7 +186,6 @@ describe('worldbankSearchProjects', () => {
 
   it('retains country diagnostics when a sector search is empty', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: 10 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR', sector: ['Invented Sector'] });
     expect(textOf(result)).toContain('match 10 projects');
     expect(textOf(result)).toContain('sector narrowed');
@@ -198,7 +196,6 @@ describe('worldbankSearchProjects', () => {
     'reports invalid sector name %j with recovery on both surfaces',
     async (sector) => {
       const search = await stubService({});
-      const tool = await loadTool();
       const result = await runToolContract(tool, { sector: [sector] });
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -221,7 +218,6 @@ describe('worldbankSearchProjects', () => {
 
   it('leaves an empty sector array unset', async () => {
     const search = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { sector: [] });
     expect(search.mock.calls[0]?.[0]).not.toHaveProperty('sectors');
     expect(result.structuredContent).not.toHaveProperty('appliedFilters.sector');
@@ -230,7 +226,6 @@ describe('worldbankSearchProjects', () => {
 
   it('preserves the sector filter and continuation for a page past the end', async () => {
     await stubService({ projects: [], total: 3, page: 3, pages: 2 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       sector: ['FY17 - Education'],
       page: 3,
@@ -250,7 +245,6 @@ describe('worldbankSearchProjects', () => {
 
   it('passes normalized theme names and echoes them on both surfaces', async () => {
     const search = await stubService({ projects: [project], total: 2142 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       theme: ['FY17 - Adaptation', 'Adaptation', ' Gender '],
       status: ['Active'],
@@ -271,7 +265,6 @@ describe('worldbankSearchProjects', () => {
 
   it('leaves an empty theme array unset', async () => {
     const search = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { theme: [] });
     expect(search.mock.calls[0]?.[0]).not.toHaveProperty('themes');
     expect(result.structuredContent).not.toHaveProperty('appliedFilters.theme');
@@ -282,7 +275,6 @@ describe('worldbankSearchProjects', () => {
     'reports invalid theme name %j with recovery on both surfaces, before any search',
     async (name) => {
       const search = await stubService({});
-      const tool = await loadTool();
       const result = await runToolContract(tool, { theme: ['Adaptation', name] });
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toMatchObject({
@@ -306,7 +298,6 @@ describe('worldbankSearchProjects', () => {
 
   it('leaves themes out by default and echoes the applied choice on both surfaces', async () => {
     const search = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     expect(tool.input.parse({}).include_themes).toBe(false);
 
     const omitted = await runToolContract(tool, { countries: 'BR' });
@@ -332,7 +323,6 @@ describe('worldbankSearchProjects', () => {
   it('serves the maximum page size with themes requested, and says the size was reduced', async () => {
     const themes = [{ name: 'Gender', code: '400000', parent: null, percent: 30 }];
     const search = await stubService({ projects: [{ ...project, themes }], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { per_page: 1001, include_themes: true });
     expect(search.mock.calls[0]?.[0]).toMatchObject({ perPage: 1000, includeThemes: true });
     expect(result.structuredContent).toMatchObject({
@@ -345,7 +335,6 @@ describe('worldbankSearchProjects', () => {
 
   it('names theme with its own advice when a theme search is empty', async () => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const alone = await runToolContract(tool, { theme: ['adaptation'] });
     const notice = (alone.structuredContent as { notice: string }).notice;
     expect(notice).toMatch(/theme was applied/);
@@ -364,7 +353,6 @@ describe('worldbankSearchProjects', () => {
 
   it('gives sector and theme advice together when both filters are in force', async () => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ sector: ['Health'], theme: ['Gender'] }), ctx);
     const notice = getEnrichment(ctx).notice as string;
@@ -375,7 +363,6 @@ describe('worldbankSearchProjects', () => {
 
   it('returns the projects the service resolved', async () => {
     await stubService({ projects: [project, sparseProject], total: 2 });
-    const tool = await loadTool();
     const result = await tool.handler(
       tool.input.parse({ query: 'climate', countries: 'BR' }),
       createMockContext({ errors: tool.errors }),
@@ -389,19 +376,14 @@ describe('worldbankSearchProjects', () => {
   // ─── Country codes ────────────────────────────────────────────────────────
 
   it.each([
-    ['BRAZ', ['BRAZ']],
-    [
-      ['BRAZ', 'B'],
-      ['BRAZ', 'B'],
-    ],
-    ['BR,INDIA', ['INDIA']],
+    [['BRAZ', 'B'], ['B']],
+    ['BR,B/', ['B/']],
     ['B', ['B']],
     ['B-', ['B-']],
   ])(
     'rejects countries=%j as invalid_country_code before any request, on both surfaces',
     async (countries, invalidCodes) => {
       const searchProjects = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
 
       // Shape-valid, so the schema lets it through to the handler's code check.
       expect(tool.input.safeParse({ countries }).success).toBe(true);
@@ -427,8 +409,6 @@ describe('worldbankSearchProjects', () => {
   );
 
   it('accepts the digit-bearing regional codes the portfolio files multi-country operations under', async () => {
-    const tool = await loadTool();
-
     // 3A (pre-split Africa), 4E (East Asia and Pacific), 1W (World) are real filter values
     // — a letters-only rule would make them unreachable.
     for (const code of ['3A', '4E', '7E', '8S', '1W', 'E2', 'P3']) {
@@ -446,7 +426,6 @@ describe('worldbankSearchProjects', () => {
 
   it('splits a single string on the comma and semicolon separators', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     await tool.handler(
       tool.input.parse({ countries: 'br; in, ZA' }),
       createMockContext({ errors: tool.errors }),
@@ -466,7 +445,6 @@ describe('worldbankSearchProjects', () => {
     'splits the pipe-joined countries %j and echoes them comma-joined',
     async (countries, codes) => {
       const searchProjects = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries });
 
       expect(result.isError).toBeFalsy();
@@ -482,7 +460,6 @@ describe('worldbankSearchProjects', () => {
     'rejects countries=%j, which names no code, as invalid_country_code before any request, on both surfaces',
     async (countries) => {
       const searchProjects = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries });
 
       expect(result.isError).toBe(true);
@@ -507,7 +484,6 @@ describe('worldbankSearchProjects', () => {
     'reads the blank countries value %j as no country filter',
     async (countries) => {
       const searchProjects = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { countries });
 
       expect(result.isError).toBeFalsy();
@@ -520,7 +496,6 @@ describe('worldbankSearchProjects', () => {
 
   it('reads a blank countries value as no country filter rather than an error', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
 
     expect(tool.input.safeParse({ countries: '' }).success).toBe(true);
     const ctx = createMockContext({ errors: tool.errors });
@@ -533,7 +508,6 @@ describe('worldbankSearchProjects', () => {
 
   it('echoes country codes uppercased and comma-joined', async () => {
     await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: ['br', 'in'] }), ctx);
 
@@ -543,8 +517,6 @@ describe('worldbankSearchProjects', () => {
   // ─── Input validation ─────────────────────────────────────────────────────
 
   it('rejects values outside the closed sets the portfolio publishes', async () => {
-    const tool = await loadTool();
-
     expect(tool.input.safeParse({ status: ['Active', 'Pipeline'] }).success).toBe(true);
     expect(tool.input.safeParse({ status: ['active'] }).success).toBe(false);
     expect(tool.input.safeParse({ status: ['Completed'] }).success).toBe(false);
@@ -559,7 +531,6 @@ describe('worldbankSearchProjects', () => {
 
   it('accepts blank optional fields from form-based clients as absent', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     await tool.handler(
       tool.input.parse({ query: '   ', approved_from: '', approved_to: '' }),
       createMockContext({ errors: tool.errors }),
@@ -575,7 +546,6 @@ describe('worldbankSearchProjects', () => {
 
   it('passes a one-sided window and a single-day inclusive window through', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
 
     await tool.handler(
       tool.input.parse({ approved_from: '2020-01-01' }),
@@ -609,7 +579,6 @@ describe('worldbankSearchProjects', () => {
     ['approved_from', '2021-04-31'],
   ])('rejects %s=%s as invalid_date before any request, on both surfaces', async (field, value) => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
 
     // Shape-valid, so the schema lets it through to the handler's calendar check.
     expect(tool.input.safeParse({ [field]: value }).success).toBe(true);
@@ -635,7 +604,6 @@ describe('worldbankSearchProjects', () => {
 
   it('rejects approved_from after approved_to as reversed_date_range, on both surfaces', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       approved_from: '2025-01-01',
       approved_to: '2020-01-01',
@@ -660,7 +628,6 @@ describe('worldbankSearchProjects', () => {
 
   it('checks the calendar before the ordering, so a bad date is not reported as reversed', async () => {
     await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       approved_from: '2025-02-30',
       approved_to: '2020-01-01',
@@ -674,7 +641,6 @@ describe('worldbankSearchProjects', () => {
 
   it('leaves abstracts out by default and echoes the applied choice', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const input = tool.input.parse({ countries: 'BR' });
 
     expect(input.include_abstract).toBe(false);
@@ -693,7 +659,6 @@ describe('worldbankSearchProjects', () => {
 
   it('echoes every filter it sent and the page size actually used', async () => {
     const searchProjects = await stubService({ projects: [project], total: 61, pages: 2 });
-    const tool = await loadTool();
 
     const explicit = createMockContext({ errors: tool.errors });
     await tool.handler(
@@ -736,7 +701,6 @@ describe('worldbankSearchProjects', () => {
       projects: [{ ...project, financialTypes: ['IDA', 'Other'] }],
       total: 243,
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {
       countries: 'ET',
       financial_type: ['IDA', 'Grants'],
@@ -751,7 +715,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('accepts exactly the financing windows financialTypes reports, case-sensitive', async () => {
-    const tool = await loadTool();
     expect(
       tool.input.safeParse({ financial_type: ['IBRD', 'IDA', 'Grants', 'Other'] }).success,
     ).toBe(true);
@@ -762,7 +725,6 @@ describe('worldbankSearchProjects', () => {
 
   it('sends no financing-window filter when none is asked for', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'BR', financial_type: [] }), ctx);
 
@@ -773,7 +735,6 @@ describe('worldbankSearchProjects', () => {
 
   it('names financial_type among the filters that emptied a country search', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: 387 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'ET', financial_type: ['IBRD'] }), ctx);
 
@@ -784,7 +745,6 @@ describe('worldbankSearchProjects', () => {
 
   it('omits filters the caller did not supply from the echo', async () => {
     await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'BR' }), ctx);
 
@@ -798,7 +758,6 @@ describe('worldbankSearchProjects', () => {
 
   it('says so when the country filter matches nothing on its own', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: 0 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     const result = await tool.handler(tool.input.parse({ countries: 'qq' }), ctx);
 
@@ -811,7 +770,6 @@ describe('worldbankSearchProjects', () => {
 
   it('blames the other filters when the country codes match on their own', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: 1946 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(
       tool.input.parse({
@@ -828,8 +786,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('says the probe count covers the codes jointly when more than one is in force', async () => {
-    const tool = await loadTool();
-
     // The probe asks the codes as one OR-set, so a positive count proves the set
     // matches — BR alone can carry it while a bogus sibling matches nothing.
     await stubService({ projects: [], total: 0, countryOnlyTotal: 831 });
@@ -851,7 +807,6 @@ describe('worldbankSearchProjects', () => {
     // The probe can also come back null because it failed, so the fallback notice
     // must not silently drop the country filter from what it says was applied.
     await stubService({ projects: [], total: 0, countryOnlyTotal: null });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'BR', status: ['Pipeline'] }), ctx);
 
@@ -862,7 +817,6 @@ describe('worldbankSearchProjects', () => {
 
   it('explains an empty result that had no country filter to probe', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: null });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ query: 'zzzqqqnotarealword' }), ctx);
 
@@ -874,7 +828,6 @@ describe('worldbankSearchProjects', () => {
 
   it('flags a page requested past the end of the results', async () => {
     await stubService({ projects: [], total: 18, page: 900, pages: 18 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'BR', page: 900 }), ctx);
 
@@ -888,7 +841,6 @@ describe('worldbankSearchProjects', () => {
     async (includeAbstract) => {
       const abstract = 'b'.repeat(5000) + 'TAIL';
       const searchProjects = await stubService({ projects: [{ ...project, abstract }], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, {
         per_page: 1001,
         include_abstract: includeAbstract,
@@ -905,7 +857,6 @@ describe('worldbankSearchProjects', () => {
 
   it.each([0, 1])('discloses maximum clamping with total %i', async (total) => {
     await stubService({ projects: [], total, page: 2, pages: 1, perPage: 1000 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { page: 2, per_page: 1001 });
     expect(result.structuredContent).toMatchObject({
       appliedFilters: { perPage: 1000, requestedPerPage: 1001 },
@@ -916,7 +867,6 @@ describe('worldbankSearchProjects', () => {
 
   it('serves the default 50 with abstracts', async () => {
     const searchProjects = await stubService({ projects: [project], total: 100, pages: 2 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { include_abstract: true });
     expect(searchProjects.mock.calls[0]?.[0]).toMatchObject({ perPage: 50 });
     expect(result.structuredContent).toMatchObject({ appliedFilters: { perPage: 50 } });
@@ -925,7 +875,6 @@ describe('worldbankSearchProjects', () => {
 
   it('echoes no requestedPerPage when the requested size fit', async () => {
     await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ per_page: 80 }), ctx);
 
@@ -936,13 +885,11 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('keeps accepting per_page up to 1000 at the schema', async () => {
-    const tool = await loadTool();
     expect(tool.input.safeParse({ per_page: 1000 }).success).toBe(true);
   });
 
   it('reads limit as per_page, on both surfaces', async () => {
     const searchProjects = await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR', limit: 5 } as never);
 
     expect(result.isError).toBeFalsy();
@@ -953,7 +900,6 @@ describe('worldbankSearchProjects', () => {
 
   it('raises no notice when the search returned results', async () => {
     await stubService({ projects: [project], total: 1 });
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
     await tool.handler(tool.input.parse({ countries: 'BR' }), ctx);
 
@@ -968,7 +914,6 @@ describe('worldbankSearchProjects', () => {
       'Page 200 at 1000 results per page starts past the 100,000-result offset.',
       'page_out_of_range',
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { page: 200, per_page: 1000 });
 
     expect((result.structuredContent as { error: { data: object } }).error.data).toMatchObject({
@@ -983,7 +928,6 @@ describe('worldbankSearchProjects', () => {
       'The World Bank Projects API answered HTTP 500.',
       'upstream_unavailable',
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR' });
 
     expect((result.structuredContent as { error: { data: object } }).error.data).toMatchObject({
@@ -999,7 +943,6 @@ describe('worldbankSearchProjects', () => {
       'upstream_unavailable',
       { status: 503 },
     );
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR' });
 
     const data = (result.structuredContent as { error: { data: Record<string, unknown> } }).error
@@ -1015,7 +958,6 @@ describe('worldbankSearchProjects', () => {
 
   it('rethrows an unrecognized upstream error untouched', async () => {
     await stubServiceError(JsonRpcErrorCode.Timeout, 'Request timed out.', 'something_else');
-    const tool = await loadTool();
     const ctx = createMockContext({ errors: tool.errors });
 
     await expect(tool.handler(tool.input.parse({ countries: 'BR' }), ctx)).rejects.toMatchObject({
@@ -1026,7 +968,6 @@ describe('worldbankSearchProjects', () => {
   // ─── Rendering ────────────────────────────────────────────────────────────
 
   it('renders every project field into content[]', async () => {
-    const tool = await loadTool();
     const blended = {
       ...project,
       abstract: 'Rehabilitation of the dam.',
@@ -1067,7 +1008,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('prints no abstract line for a row without one, and one for a row that has one', async () => {
-    const tool = await loadTool();
     const [block] =
       tool.format?.({
         projects: [sparseProject, { ...project, abstract: 'Rehabilitation of the dam.' }, project],
@@ -1089,7 +1029,6 @@ describe('worldbankSearchProjects', () => {
       projects: [{ ...project, objective }, sparseProject],
       total: 2,
     });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR' });
 
     expect(result.isError).toBeFalsy();
@@ -1134,7 +1073,6 @@ describe('worldbankSearchProjects', () => {
       ],
     };
     await stubService({ projects: [unsplit, split, sparseProject], total: 3 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {});
 
     expect(result.isError).toBeFalsy();
@@ -1155,7 +1093,6 @@ describe('worldbankSearchProjects', () => {
   it('escapes Markdown in sub-sector fields on content[] only', async () => {
     const hostile = { name: 'A *b* [c]', code: 'X|Y', majorSector: '`m`', percent: 12.5 };
     await stubService({ projects: [{ ...project, sectors: [hostile] }], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {});
 
     expect(result.structuredContent).toMatchObject({ projects: [{ sectors: [hostile] }] });
@@ -1206,7 +1143,6 @@ describe('worldbankSearchProjects', () => {
     };
     const themeless = { ...project, id: 'P515194', themes: [] };
     await stubService({ projects: [current, legacy, unsplit, themeless], total: 4 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { theme: ['Adaptation'], include_themes: true });
 
     expect(result.isError).toBeFalsy();
@@ -1236,7 +1172,6 @@ describe('worldbankSearchProjects', () => {
   it('escapes Markdown in theme fields on content[] only', async () => {
     const hostile = { name: 'A *b* [c]', code: 'X|Y', parent: '`m`', percent: 12.5 };
     await stubService({ projects: [{ ...project, themes: [hostile] }], total: 1 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { include_themes: true });
 
     expect(result.structuredContent).toMatchObject({ projects: [{ themes: [hostile] }] });
@@ -1259,7 +1194,6 @@ describe('worldbankSearchProjects', () => {
   ]);
 
   it('cites only sector names that return operations, and points at sectors[].name', async () => {
-    const tool = await loadTool();
     const sectorInput = (tool.input.shape.sector as unknown as { description: string }).description;
     const cited = [
       ...[...tool.description.matchAll(/sector: (\[[^\]]*\])/g)].flatMap(
@@ -1280,6 +1214,8 @@ describe('worldbankSearchProjects', () => {
     const notice = getEnrichment(ctx).notice as string;
     expect(notice).toMatch(/sectors\[\]\.name/);
     expect(notice).toMatch(/not the majorSectors names/);
+    expect(notice).toContain('exactly, case included');
+    expect(sectorInput).toMatch(/case-sensitive/);
   });
 
   /** Theme names that return active operations through the theme filter, measured 2026-11-19. */
@@ -1292,7 +1228,6 @@ describe('worldbankSearchProjects', () => {
   ]);
 
   it('answers the climate-adaptation example with theme, citing only names that return operations', async () => {
-    const tool = await loadTool();
     const themeInput = (tool.input.shape.theme as unknown as { description: string }).description;
     const cited = [
       ...[...tool.description.matchAll(/theme: (\[[^\]]*\])/g)].flatMap(
@@ -1331,7 +1266,6 @@ describe('worldbankSearchProjects', () => {
   );
 
   it('presents no retired regional code or region as current in any text it shows the caller', async () => {
-    const tool = await loadTool();
     const { z } = await import('@cyanheads/mcp-ts-core');
     const malformed = await runToolContract(tool, { countries: 'B-' });
     await stubService({ projects: [], total: 0, countryOnlyTotal: 0 });
@@ -1388,7 +1322,6 @@ describe('worldbankSearchProjects', () => {
       grantAmount: 270_000_000,
     };
     await stubService({ projects: [grantOnly, blended], total: 2 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { query: 'P516289' });
 
     expect(result.isError).toBeFalsy();
@@ -1409,7 +1342,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('prints null, zero, and sole-equal-total commitment components', async () => {
-    const tool = await loadTool();
     const ibrdOnly = {
       ...project,
       id: 'P100001',
@@ -1438,7 +1370,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('describes the grant amount apart from the Grants financing window', async () => {
-    const tool = await loadTool();
     const item = (
       tool.output.shape.projects as unknown as {
         element: { shape: Record<string, { description?: string }> };
@@ -1456,7 +1387,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('renders an empty result without throwing', async () => {
-    const tool = await loadTool();
     const [block] = tool.format?.({ projects: [] }) ?? [];
     expect((block as { text: string }).text).toContain('No projects returned.');
   });
@@ -1500,7 +1430,6 @@ describe('worldbankSearchProjects', () => {
     'normalizes query %j to %j before sending and echoes it on both surfaces',
     async (raw, expected) => {
       const search = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { query: raw });
 
       expect(result.isError).toBeFalsy();
@@ -1514,7 +1443,6 @@ describe('worldbankSearchProjects', () => {
     'rejects punctuation-only query %j as invalid_query before any request',
     async (query) => {
       const search = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { query });
 
       const expectedHint =
@@ -1550,7 +1478,6 @@ describe('worldbankSearchProjects', () => {
     'NOT solar AND NOT wind',
   ])('explains exclusion-only zero-hit query %j in the empty-result notice', async (query) => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { query });
 
     const notice = (result.structuredContent as { notice: string }).notice;
@@ -1560,7 +1487,6 @@ describe('worldbankSearchProjects', () => {
 
   it('adds exclusion-only advice alongside country probe diagnostics when a country search is zero', async () => {
     await stubService({ projects: [], total: 0, countryOnlyTotal: 412 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { countries: 'BR', query: 'NOT solar' });
 
     const notice = (result.structuredContent as { notice: string }).notice;
@@ -1579,7 +1505,6 @@ describe('worldbankSearchProjects', () => {
     'not solar',
   ])('does not misfire exclusion-only notice on positive zero-hit query %j', async (query) => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, { query });
 
     const notice = (result.structuredContent as { notice: string }).notice;
@@ -1587,7 +1512,6 @@ describe('worldbankSearchProjects', () => {
   });
 
   it('notes diacritic sensitivity in the query input description', async () => {
-    const tool = await loadTool();
     const queryDesc = (tool.input.shape.query as unknown as { description: string }).description;
     expect(queryDesc).toMatch(/diacritic/i);
   });
@@ -1596,7 +1520,6 @@ describe('worldbankSearchProjects', () => {
 
   it('treats empty es_risk_rating and blank parent_project_id as unset on all surfaces', async () => {
     const search = await stubService({ projects: [], total: 0, countryOnlyTotal: 50 });
-    const tool = await loadTool();
     for (const parent_project_id of ['', '   ']) {
       const result = await runToolContract(tool, {
         countries: 'BR',
@@ -1624,7 +1547,6 @@ describe('worldbankSearchProjects', () => {
     'trims and uppercases parent_project_id %j before sending and echoing',
     async (parent_project_id) => {
       const search = await stubService({ projects: [project], total: 1 });
-      const tool = await loadTool();
       const result = await runToolContract(tool, { parent_project_id });
 
       expect(result.isError).toBeFalsy();
@@ -1639,7 +1561,6 @@ describe('worldbankSearchProjects', () => {
   it.each(['bad', 'P176758^P180547', 'P12345', 'P1234567'])(
     'rejects invalid parent_project_id %j with the expected message',
     async (parent_project_id) => {
-      const tool = await loadTool();
       const parsed = tool.input.safeParse({ parent_project_id });
       expect(parsed.success).toBe(false);
       if (!parsed.success) {
@@ -1654,7 +1575,6 @@ describe('worldbankSearchProjects', () => {
 
   it('keeps query normalization, exclusion scanning, and parent_project_id validation linear on worst-case inputs', async () => {
     await stubService({ projects: [], total: 0 });
-    const tool = await loadTool();
     const n = 20_000;
     const worstQueries = [
       '§1 x'.repeat(n) + '\ny',
@@ -1686,7 +1606,6 @@ describe('worldbankSearchProjects', () => {
   // ─── Status, boardApprovalDate, projectCost, and ratings descriptions (#115, #116, #118) ──
 
   it('describes Pipeline, Dropped, boardApprovalDate, projectCost, ratings, and evaluation accurately', async () => {
-    const tool = await loadTool();
     const statusDesc = (tool.input.shape.status as unknown as { description: string }).description;
     const item = (
       tool.output.shape.projects as unknown as {
@@ -1747,7 +1666,6 @@ describe('worldbankSearchProjects', () => {
       evaluation: { outcome: 'Out *x*', evaluatedOn: '2025-01-01' },
     };
     await stubService({ projects: [rated, partial, sparseProject, hostile], total: 4 });
-    const tool = await loadTool();
     const result = await runToolContract(tool, {});
 
     expect(result.isError).toBeFalsy();

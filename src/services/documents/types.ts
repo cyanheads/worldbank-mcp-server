@@ -6,40 +6,38 @@
  * @module services/documents/types
  */
 
-/**
- * One document record as the WDS `/wds` endpoint returns it under the requested
- * `fl` field list. Every field is optional because upstream coverage varies:
- * `projectid` is absent on some matching records and comma-separated on
- * multi-project documents, `repnb` is absent on ~5–20% of records, and
- * `display_title` commonly carries embedded line breaks and indentation.
- */
-export interface RawProjectDocument {
-  display_title?: string | null;
-  docdt?: string | null;
-  docty?: string | null;
-  id?: string | null;
-  projectid?: string | null;
-  repnb?: string | null;
-  url?: string | null;
-}
+import { z } from '@cyanheads/mcp-ts-core';
 
-/**
- * The WDS `/wds` response envelope. `documents` is keyed by `"D<id>"` and always
- * includes a `"facets"` object alongside document records — even on empty or
- * past-end pages.
- */
-export interface RawDocumentsEnvelope {
-  documents?: Record<string, unknown>;
-  os?: number | string;
-  page?: number | string;
-  rows?: number | string;
-  total?: number | string;
-}
+const field = z.string().nullish();
+
+/** Only the fields used by document tools are required to have a known shape. */
+export const documentRecord = z.object({
+  abstracts: z.object({ 'cdata!': field }).nullish(),
+  authors: z.record(z.string(), z.object({ author: field })).nullish(),
+  count: field,
+  countrycode: field,
+  display_title: field,
+  docdt: field,
+  docty: field,
+  id: field,
+  lang: field,
+  pdfurl: field,
+  projectid: field,
+  repnb: field,
+  txturl: field,
+  url: field,
+});
+
+/** Record after validation, before metadata normalization. */
+export type RawProjectDocument = z.infer<typeof documentRecord>;
 
 /** One normalized project document row as the tool layer consumes it. */
 export interface ProjectDocument {
   /** Calendar date (`YYYY-MM-DD`) narrowed from `docdt`; null when absent. */
   date: string | null;
+  id: string | null;
+  language: string | null;
+  pdfUrl: string | null;
   /** Project IDs listed on `projectid`, split on commas; empty when omitted. */
   projectIds: string[];
   /** Report number (`repnb`); null when absent. */

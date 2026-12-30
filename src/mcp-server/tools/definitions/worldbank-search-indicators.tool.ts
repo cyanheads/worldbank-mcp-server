@@ -33,7 +33,7 @@ export const worldbankSearchIndicators = tool('worldbank_search_indicators', {
       .string()
       .optional()
       .describe(
-        'Keywords, an indicator name, or an ID (e.g. "GDP per capita", "NY.GDP.MKTP.CD"); every term must match the ID, name, or full description, in any order. Punctuation is ignored, so it needs a letter or digit.',
+        'Every term must match the ID, name or full description in any order. Common British and American spellings match (labour/labor). Punctuation is ignored. Include a letter or digit.',
       ),
     topic_id: z
       .string()

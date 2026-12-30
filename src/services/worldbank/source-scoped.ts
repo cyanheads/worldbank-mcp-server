@@ -19,8 +19,15 @@ import type {
   RawSourceVariable,
 } from './types.js';
 
-/** The concepts every routable source carries, which map onto the tool's own inputs. */
-const CORE_CONCEPTS = new Set(['country', 'series', 'time']);
+/** Source 77 requires the final encoded space even on its value listing. */
+export function countryAxis(sourceId: string): string {
+  return sourceId === '77' ? 'receiving countries ' : 'country';
+}
+
+/** Source 16 calls its annual period axis Year. */
+export function timeAxis(sourceId: string): string {
+  return sourceId === '16' ? 'year' : 'time';
+}
 
 /**
  * How a source's data is addressed: its display name and, when it has one, the
@@ -32,7 +39,7 @@ export type SourceLayout = { sourceId: string; sourceName: string; dimension: st
 /**
  * Read `/sources/{id}/concepts` into a layout. A source is routable when it
  * carries Country, Series, and Time plus at most one further concept; anything
- * else — a subnational geography, a `Year` axis, two extra dimensions — has no
+ * else — a subnational geography, two extra dimensions — has no
  * mapping onto the tool's inputs and yields `undefined`.
  */
 export function layoutFromConcepts(
@@ -42,8 +49,9 @@ export function layoutFromConcepts(
   const source = listing.source?.[0];
   const concepts = (source?.concept ?? []).map((c) => c.id ?? '').filter(Boolean);
   const lowered = new Set(concepts.map((c) => c.toLowerCase()));
-  if (![...CORE_CONCEPTS].every((core) => lowered.has(core))) return;
-  const extra = concepts.filter((c) => !CORE_CONCEPTS.has(c.toLowerCase()));
+  const axes = [countryAxis(sourceId), 'series', timeAxis(sourceId)];
+  if (!axes.every((axis) => lowered.has(axis))) return;
+  const extra = concepts.filter((c) => !axes.includes(c.toLowerCase()));
   if (extra.length > 1) return;
   return { sourceId, sourceName: (source?.name ?? '').trim(), dimension: extra[0] };
 }
@@ -122,16 +130,16 @@ export type ScopedRow = {
  */
 export function readRow(
   raw: RawSourceObservation,
-  dimensionConcept: string | undefined,
+  { sourceId, dimension }: Pick<SourceLayout, 'sourceId' | 'dimension'>,
 ): ScopedRow | undefined {
   const byConcept = new Map(
     (raw.variable ?? []).map((v) => [(v.concept ?? '').toLowerCase(), v] as const),
   );
-  const country = byConcept.get('country');
-  const time = byConcept.get('time');
+  const country = byConcept.get(countryAxis(sourceId));
+  const time = byConcept.get(timeAxis(sourceId));
   if (!country?.id || !time?.id) return;
   const series = byConcept.get('series');
-  const extra = dimensionConcept ? byConcept.get(dimensionConcept.toLowerCase()) : undefined;
+  const extra = dimension ? byConcept.get(dimension.toLowerCase()) : undefined;
   return {
     ...(series?.id && { indicatorId: series.id }),
     countryId: country.id,

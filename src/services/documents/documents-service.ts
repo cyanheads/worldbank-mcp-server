@@ -6,10 +6,12 @@
  * @module services/documents/documents-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
+  JsonRpcErrorCode,
   McpError,
+  notFound,
   serializationError,
   serviceUnavailable,
   validationError,
@@ -23,8 +25,15 @@ import {
   retryWithinCallDeadline,
   withCallDeadline,
 } from '@/services/call-deadline.js';
+import { normalizeProjectIds } from '@/services/project-ids.js';
 import { MAX_PROJECT_DOCUMENTS_PER_PAGE } from '@/services/response-budget.js';
-import type { ProjectDocument, RawDocumentsEnvelope, RawProjectDocument } from './types.js';
+import {
+  applyDocumentDates,
+  type DateRange,
+  MAX_SEARCH_OFFSET,
+  searchOffset,
+} from './search-filters.js';
+import { documentRecord, type ProjectDocument, type RawProjectDocument } from './types.js';
 
 export { DOCUMENTS_TIMEOUT_HINT };
 
@@ -35,53 +44,42 @@ type ReqCtx = Context & Record<string, unknown>;
  * Largest `os` the WDS endpoint accepts. Past it Azure Search returns HTTP 400
  * (`$skip` out of range) with internal search-cluster URLs in the body.
  */
-export const MAX_DOCUMENTS_OFFSET = 100_000;
-
-/** Largest number of project IDs one `proid` query accepts. */
-export const MAX_PROJECT_IDS = 100;
+export const MAX_DOCUMENTS_OFFSET = MAX_SEARCH_OFFSET;
+const primary = 'https://search.worldbank.org/api/v3';
+const legacy = 'https://search.worldbank.org/api/v2';
+const facetsSchema = z.record(
+  z.string(),
+  z.object({ name: z.string(), count: z.number().int().nonnegative() }),
+);
+function readFacets(value: unknown) {
+  const parsed = z
+    .object({ count_exact: facetsSchema.optional(), docty_exact: facetsSchema.optional() })
+    .safeParse(value ?? {});
+  if (!parsed.success) throw serializationError('Invalid WDS facet counts.');
+  return {
+    countries: Object.values(parsed.data.count_exact ?? {}),
+    documentTypes: Object.values(parsed.data.docty_exact ?? {}),
+  };
+}
+type WdsPage = { raw: RawProjectDocument[]; total: number; facets: unknown };
 
 /** Separator for multi-value `proid` and `docty_exact` filters. */
 const MULTI_VALUE_SEPARATOR = '^';
 
-/** A single World Bank project ID (`P` + 6 digits), case-insensitive without `/i`. */
-const PROJECT_ID_PATTERN = /^[Pp][0-9]{6}$/;
-
 /** Fields requested via `fl`. `id` identifies document rows apart from metadata keys. */
-const DOCUMENT_FIELDS = ['id', 'projectid', 'docdt', 'docty', 'repnb', 'display_title', 'url'].join(
-  ',',
-);
+const DOCUMENT_FIELDS = [
+  'id',
+  'projectid',
+  'docdt',
+  'docty',
+  'repnb',
+  'display_title',
+  'url',
+  'lang',
+  'pdfurl',
+].join(',');
 
 // ─── Input normalization ─────────────────────────────────────────────────────
-
-/**
- * Trim, uppercase, validate (`P` + 6 digits), and deduplicate project IDs in
- * first-seen order. Rejects empty, >100, or malformed inputs before any request.
- */
-export function normalizeProjectIds(projectIds: readonly string[]): string[] {
-  if (projectIds.length === 0 || projectIds.length > MAX_PROJECT_IDS) {
-    throw validationError(
-      `project_ids must contain between 1 and ${MAX_PROJECT_IDS} project IDs (received ${projectIds.length}).`,
-      { reason: 'invalid_project_id', retryable: false },
-    );
-  }
-  const normalized: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of projectIds) {
-    const trimmed = raw.trim();
-    if (!PROJECT_ID_PATTERN.test(trimmed)) {
-      throw validationError(
-        `Project ID "${raw}" must be P followed by 6 digits, such as P146330.`,
-        { reason: 'invalid_project_id', retryable: false },
-      );
-    }
-    const upper = trimmed.toUpperCase();
-    if (!seen.has(upper)) {
-      seen.add(upper);
-      normalized.push(upper);
-    }
-  }
-  return normalized;
-}
 
 /**
  * Trim and deduplicate exact upstream `docty` names in first-seen order,
@@ -184,28 +182,55 @@ function normalizeDocumentUrl(value: string | null | undefined): string | null {
   return null;
 }
 
-/**
- * Whether an entry inside `documents` is a document record rather than metadata
- * such as `"facets": {}`. Requires a plain object with at least one expected
- * string field.
- */
-function isRawDocumentRecord(key: string, value: unknown): value is RawProjectDocument {
-  if (key === 'facets') return false;
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return (
-    typeof record.id === 'string' ||
-    typeof record.docdt === 'string' ||
-    typeof record.docty === 'string' ||
-    typeof record.repnb === 'string' ||
-    typeof record.display_title === 'string' ||
-    typeof record.projectid === 'string' ||
-    typeof record.url === 'string'
-  );
+const count = z
+  .union([z.number(), z.string().regex(/^\d+$/).transform(Number)])
+  .pipe(z.int().nonnegative());
+const envelope = z.object({
+  total: count,
+  os: count.optional(),
+  documents: z.record(z.string(), z.unknown()),
+});
+
+/** A short, missing or overfull page must never change which index wins the merge. */
+function parsePage(text: string, url: string): WdsPage {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (cause) {
+    throw serializationError('The Documents API returned invalid JSON.', {}, { cause });
+  }
+  const parsed = envelope.safeParse(data);
+  if (!parsed.success) throw serializationError('The Documents API returned an invalid page.');
+  const { total, os, documents } = parsed.data;
+  const params = new URL(url).searchParams;
+  const offset = Number(params.get('os'));
+  const rows = Number(params.get('rows') ?? 1);
+  const raw: RawProjectDocument[] = [];
+  for (const [key, entry] of Object.entries(documents)) {
+    if (!/^D\d+$/.test(key)) continue;
+    const row = documentRecord.safeParse(entry);
+    const id = key.slice(1);
+    if (!row.success || (row.data.id != null && row.data.id !== id)) {
+      throw serializationError('The Documents API returned an invalid document record.');
+    }
+    raw.push({ ...row.data, id });
+  }
+  if (
+    (os !== undefined && os !== offset) ||
+    raw.length !== Math.max(0, Math.min(rows, total - offset))
+  ) {
+    throw serializationError(
+      'The Documents API returned records inconsistent with the requested page.',
+    );
+  }
+  return { raw, total, facets: documents.facets };
 }
 
 function normalizeDocument(raw: RawProjectDocument): ProjectDocument {
   return {
+    id: cleanString(raw.id),
+    language: cleanString(raw.lang),
+    pdfUrl: normalizeDocumentUrl(raw.pdfurl),
     projectIds: parseProjectIds(raw.projectid),
     date: toCalendarDate(raw.docdt),
     type: cleanString(raw.docty),
@@ -217,7 +242,7 @@ function normalizeDocument(raw: RawProjectDocument): ProjectDocument {
 
 // ─── Service ─────────────────────────────────────────────────────────────────
 
-export type ProjectDocumentsOptions = {
+export type ProjectDocumentsOptions = DateRange & {
   /** Exact upstream document type names (`docty_exact`), combined as OR; omitted or empty = all types. */
   documentTypes?: readonly string[];
   page: number;
@@ -227,6 +252,7 @@ export type ProjectDocumentsOptions = {
 };
 
 export type ProjectDocumentsResult = {
+  incomplete?: boolean;
   documents: ProjectDocument[];
   page: number;
   pages: number;
@@ -242,31 +268,68 @@ export class DocumentsService {
     this.baseUrl = getServerConfig().documentsBaseUrl.replace(/\/$/, '');
   }
 
-  private buildUrl(opts: {
-    documentTypes: readonly string[];
-    offset: number;
-    projectIds: readonly string[];
-    rows: number;
-  }): string {
-    const qs = new URLSearchParams({
-      format: 'json',
-      proid: opts.projectIds.join(MULTI_VALUE_SEPARATOR),
-      srt: 'docdt',
-      order: 'desc',
-      fl: DOCUMENT_FIELDS,
-      rows: String(opts.rows),
-      os: String(opts.offset),
-    });
-    if (opts.documentTypes.length > 0) {
-      qs.set('docty_exact', opts.documentTypes.join(MULTI_VALUE_SEPARATOR));
-    }
-    return `${this.baseUrl}/wds?${qs.toString()}`;
+  /** Exact lookups use the same authority as the configured listing. */
+  async documentById(id: string, ctx: Context) {
+    const params = new URLSearchParams({ format: 'json', id, fl: `${DOCUMENT_FIELDS},txturl` });
+    const { raw, total } = await this.fetchPage(`${this.baseUrl}/wds?${params}`, ctx);
+    if (!total && !raw.length)
+      throw notFound('No document matched this ID.', {
+        reason: 'document_not_found',
+        retryable: false,
+      });
+    const record = raw[0];
+    if (total !== 1 || raw.length !== 1 || record?.id !== id)
+      throw serializationError('The document lookup did not return the requested ID.');
+    return { document: normalizeDocument(record), textUrl: cleanString(record.txturl) };
   }
 
-  private fetchPage(
-    url: string,
+  /** Archive search needs the full projection because an explicit authors field drops the names. */
+  async searchDocuments(
+    opts: DateRange & {
+      query?: string;
+      countries: string[];
+      languages: string[];
+      documentTypes: string[];
+      sort: 'newest' | 'relevance';
+      includeAbstract: boolean;
+      offset: number;
+      rows: number;
+    },
     ctx: Context,
-  ): Promise<{ raw: RawProjectDocument[]; total: number }> {
+  ) {
+    const params = new URLSearchParams({
+      format: 'json',
+      fl: '*',
+      fct: 'count_exact,docty_exact',
+      os: String(opts.offset),
+      rows: String(opts.rows),
+    });
+    if (opts.query) params.set('qterm', opts.query);
+    if (opts.countries.length) params.set('countrycode_exact', opts.countries.join('^'));
+    if (opts.languages.length) params.set('lang_exact', opts.languages.join('^'));
+    if (opts.documentTypes.length) params.set('docty_exact', opts.documentTypes.join('^'));
+    if (opts.sort === 'newest') {
+      params.set('srt', 'docdt');
+      params.set('order', 'desc');
+    }
+    applyDocumentDates(params, opts);
+    const { raw, total, facets } = await this.fetchPage(`${this.baseUrl}/wds?${params}`, ctx);
+    return {
+      total,
+      facets: readFacets(facets),
+      documents: raw.map((row) => ({
+        ...normalizeDocument(row),
+        countries: cleanString(row.count),
+        countryCodes: parseProjectIds(row.countrycode),
+        authors: Object.values(row.authors ?? {}).flatMap((item) =>
+          item.author?.trim() ? [item.author.trim()] : [],
+        ),
+        ...(opts.includeAbstract && { abstract: cleanString(row.abstracts?.['cdata!']) }),
+      })),
+    };
+  }
+
+  private fetchPage(url: string, ctx: Context): Promise<WdsPage> {
     ctx.log.debug('Fetching World Bank project documents', { url });
 
     return retryWithinCallDeadline(
@@ -278,8 +341,26 @@ export class DocumentsService {
           const response = await fetchWithTimeout(url, timeoutMs, ctx as ReqCtx, { signal });
           text = await response.text();
         } catch (error) {
+          if (
+            error instanceof McpError &&
+            (error.data?.status ?? error.data?.statusCode) === 400 &&
+            new URL(url).searchParams.has('qterm')
+          )
+            throw validationError(
+              'The Documents API could not parse this search.',
+              { reason: 'invalid_query', retryable: false },
+              { cause: error },
+            );
           if (error instanceof McpError) throw classifyDocumentsError(error);
-          throw error;
+          signal.throwIfAborted();
+          throw serviceUnavailable(
+            'The Documents API request was interrupted.',
+            {
+              reason: 'upstream_unavailable',
+              retryable: true,
+            },
+            { cause: error },
+          );
         }
 
         if (/^\s*<(!DOCTYPE\s+html|html[\s>])/i.test(text)) {
@@ -289,41 +370,7 @@ export class DocumentsService {
           );
         }
 
-        let parsed: RawDocumentsEnvelope;
-        try {
-          parsed = JSON.parse(text) as RawDocumentsEnvelope;
-        } catch (error) {
-          throw serializationError(
-            'The World Bank Documents & Reports API returned a response that is not JSON.',
-            { url },
-            { cause: error },
-          );
-        }
-
-        const documents = parsed.documents;
-        if (typeof documents !== 'object' || documents === null || Array.isArray(documents)) {
-          throw serializationError(
-            'The World Bank Documents & Reports API returned a response without the expected documents object.',
-            { url },
-          );
-        }
-
-        const total = Number(parsed.total ?? 0);
-        if (!Number.isFinite(total) || total < 0) {
-          throw serializationError(
-            'The World Bank Documents & Reports API returned a response whose total is not a valid count.',
-            { url },
-          );
-        }
-
-        const raw: RawProjectDocument[] = [];
-        for (const [key, value] of Object.entries(documents)) {
-          if (isRawDocumentRecord(key, value)) {
-            raw.push(value);
-          }
-        }
-
-        return { raw, total };
+        return parsePage(text, url);
       },
       // attemptTimeoutMs applies only without a call deadline, which getProjectDocuments always starts.
       { attemptTimeoutMs: CALL_DEADLINE_MS, baseDelayMs: 1000 },
@@ -344,24 +391,78 @@ export class DocumentsService {
 
     // Upstream silently caps rows at 1,000 while echoing larger values.
     const rows = Math.min(opts.perPage, MAX_PROJECT_DOCUMENTS_PER_PAGE);
-    const offset = (opts.page - 1) * rows;
-    if (offset > MAX_DOCUMENTS_OFFSET) {
-      throw validationError(
-        `Page ${opts.page} at ${rows} results per page starts past the ${MAX_DOCUMENTS_OFFSET.toLocaleString('en-US')}-result offset the World Bank Documents & Reports API serves.`,
-        { reason: 'page_out_of_range', page: opts.page, perPage: rows, retryable: false },
-      );
-    }
-
-    const url = this.buildUrl({ projectIds, documentTypes, offset, rows });
-    const { raw, total } = await this.fetchPage(url, ctx);
-
-    return {
+    const offset = searchOffset(opts.page, rows);
+    const params = new URLSearchParams({
+      format: 'json',
+      proid: projectIds.join('^'),
+      srt: 'docdt',
+      order: 'desc',
+      fl: DOCUMENT_FIELDS,
+    });
+    if (documentTypes.length) params.set('docty_exact', documentTypes.join('^'));
+    applyDocumentDates(params, opts);
+    const read = (base: string, start: number, size: number) =>
+      this.fetchPage(`${base}/wds?${params}&os=${start}&rows=${size}`, ctx);
+    const page = await read(this.baseUrl, offset, rows);
+    const result = (raw: RawProjectDocument[], total: number): ProjectDocumentsResult => ({
       documents: raw.map(normalizeDocument),
       total,
       page: opts.page,
       pages: Math.max(1, Math.ceil(total / rows)),
       perPage: rows,
+    });
+    if (this.baseUrl !== primary) return result(page.raw, page.total);
+
+    /** The two indexes have different membership. Only a complete ID union can give a stable page and total. */
+    const collect = async (base: string, initial?: WdsPage) => {
+      const size = MAX_PROJECT_DOCUMENTS_PER_PAGE;
+      const first =
+        initial && initial.raw.length === initial.total ? initial : await read(base, 0, size);
+      const byId = new Map<string, RawProjectDocument>();
+      if (first.total > MAX_SEARCH_OFFSET + size) return;
+      for (let start = 0; start < first.total; start += size) {
+        const current = start === 0 ? first : await read(base, start, size);
+        if (
+          current.total !== first.total ||
+          current.raw.length !== Math.min(size, first.total - start)
+        )
+          return;
+        for (const doc of current.raw) {
+          if (!doc.id || byId.has(doc.id)) return;
+          byId.set(doc.id, doc);
+        }
+      }
+      return byId;
     };
+    const partial = () => ({ ...result(page.raw, page.total), incomplete: true });
+    let older: Awaited<ReturnType<typeof collect>>;
+    try {
+      older = await collect(legacy);
+    } catch (error) {
+      if (
+        ctx.signal.aborted ||
+        !(error instanceof McpError) ||
+        error.code === JsonRpcErrorCode.RequestCancelled
+      )
+        throw error;
+      return partial();
+    }
+    if (!older) return partial();
+    if (!older.size) return result(page.raw, page.total);
+    if (page.total > MAX_SEARCH_OFFSET + MAX_PROJECT_DOCUMENTS_PER_PAGE) return partial();
+    const all = await collect(primary, page);
+    if (!all || all.size !== page.total) {
+      throw serializationError(
+        'The current document index changed while paging. Repeat the search.',
+      );
+    }
+    for (const [id, doc] of older) if (!all.has(id)) all.set(id, doc);
+    const ordered = [...all.values()].sort(
+      (a, b) =>
+        (b.docdt?.slice(0, 10) ?? '').localeCompare(a.docdt?.slice(0, 10) ?? '') ||
+        (b.id ?? '').localeCompare(a.id ?? ''),
+    );
+    return result(ordered.slice(offset, offset + rows), ordered.length);
   }
 }
 

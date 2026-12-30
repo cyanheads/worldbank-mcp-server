@@ -8,6 +8,7 @@ import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-c
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { worldbankGetCountry } from '@/mcp-server/tools/definitions/worldbank-get-country.tool.js';
 
 vi.mock('@/services/worldbank/worldbank-service.js', () => ({
   getWorldBankApiService: vi.fn(),
@@ -50,9 +51,6 @@ describe('worldbankGetCountry', () => {
         }),
       ),
     } as never);
-    const { worldbankGetCountry } = await import(
-      '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
-    );
     const result = await runToolContract(worldbankGetCountry, { country_code: 'ZZ' });
 
     expect(result.structuredContent).toMatchObject({
@@ -83,8 +81,8 @@ describe('worldbankGetCountry', () => {
       name: 'United States',
       isAggregate: false,
     });
-    expect(result.region.id).toBe('NAC');
-    expect(result.incomeLevel.id).toBe('HIC');
+    expect(result.region).toMatchObject({ id: 'NAC' });
+    expect(result.incomeLevel).toMatchObject({ id: 'HIC' });
   });
 
   it('throws country_not_found for invalid code', async () => {
@@ -227,7 +225,7 @@ describe('worldbankGetCountry', () => {
     },
   );
 
-  it.each([['USA;CAN'], ['USA,CAN'], ['US CA'], ['USAA'], ['U'], ['a/b']])(
+  it.each([['USA;CAN'], ['USA,CAN'], ['U'], ['a/b']])(
     'rejects the malformed or multi-code selector %j at the schema',
     async (code) => {
       const { worldbankGetCountry } = await import(
@@ -239,16 +237,16 @@ describe('worldbankGetCountry', () => {
     },
   );
 
-  it('advertises the single-code constraint as a JSON Schema pattern', async () => {
+  it('allows names and codes without advertising a code-only pattern', async () => {
     const { worldbankGetCountry } = await import(
       '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
     );
     const property = z.toJSONSchema(worldbankGetCountry.input).properties?.country_code;
     const pattern = typeof property === 'object' ? property.pattern : undefined;
-    expect(pattern).toBeDefined();
-    const re = new RegExp(pattern ?? '');
-    expect(['USA', 'US', '1W', 'all'].every((code) => re.test(code))).toBe(true);
-    expect(['USA;CAN', 'USA,CAN', 'USAA'].some((code) => re.test(code))).toBe(false);
+    expect(pattern).toBeUndefined();
+    expect(worldbankGetCountry.input.parse({ country_code: 'Congo, Dem. Rep.' })).toEqual({
+      country_code: 'Congo, Dem. Rep.',
+    });
   });
 
   /**
@@ -348,6 +346,7 @@ describe('worldbankGetCountry', () => {
       '@/mcp-server/tools/definitions/worldbank-get-country.tool.js'
     );
     expect(worldbankGetCountry.errors?.map((e) => e.reason)).toEqual([
+      'upstream_unavailable',
       'country_not_found',
       'multiple_countries',
       'upstream_timeout',
@@ -445,18 +444,23 @@ describe('worldbankGetCountry', () => {
     return tools[0]!;
   }
 
-  it('serves a country_code-only inputSchema in tools/list', async () => {
+  it('serves country_code with optional history in tools/list', async () => {
     const served = await fetchServedCountryTool();
     expect(JSON.stringify(served.inputSchema)).toBe(
       JSON.stringify({
         type: 'object',
         $schema: 'https://json-schema.org/draft/2020-12/schema',
         properties: {
+          include_history: {
+            description:
+              'Include fiscal-year spans of income, lending and fragile status where published. For workbook-only IDs, current metadata is null.',
+            type: 'boolean',
+          },
           country_code: {
             type: 'string',
-            pattern: '^[A-Za-z0-9]{2,3}$',
+            minLength: 1,
             description:
-              'One ISO2 (US), ISO3 (USA), or World Bank aggregate (EAS, HIC, WLD) code; not "all" or a list.',
+              'One country name (Kenya), ISO2 (US), ISO3 (USA), or World Bank aggregate code (EAS, HIC, WLD). Excludes "all" and lists.',
           },
         },
         required: ['country_code'],
@@ -483,7 +487,7 @@ describe('worldbankGetCountry', () => {
     expect(getCountry).toHaveBeenLastCalledWith('US', expect.anything());
 
     getCountry.mockClear();
-    for (const bad of ['Kenya', '', '   ']) {
+    for (const bad of ['Kenya;US', '', '   ']) {
       const rejected = await runToolContract(worldbankGetCountry, { country_code: bad });
       expect(rejected.isError).toBe(true);
       expect(rejected.structuredContent).toMatchObject({
@@ -551,7 +555,7 @@ describe('worldbankGetCountry', () => {
   );
 
   it.each([
-    ['country name', { country: 'Kenya' }],
+    ['country list', { country: 'Kenya;US' }],
     ['empty string', { country: '' }],
     ['whitespace only', { country: '   ' }],
   ])(

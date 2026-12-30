@@ -18,6 +18,7 @@ export const worldbankGetIndicator = tool('worldbank_get_indicator', {
   description:
     'Fetch metadata for one World Bank indicator (unit, aggregation method, periodicity, reference period, license, source, organization, topics; set include_methodology=true for methodology, limitations, and otherNotes). Find IDs with worldbank_search_indicators.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
+  inputAliases: { indicator: 'indicator_id' },
   input: z.object({
     indicator_id: z
       .string()

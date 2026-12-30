@@ -1,5 +1,5 @@
 /**
- * @fileoverview The `per_page` input shared by the six paged tools: positive
+ * @fileoverview The shared `per_page` input on paged service calls: positive
  * integer validation in both `WORLDBANK_CLAMP_LIMITS` modes, and each tool's
  * wiring of the clamp — the served size sent upstream, the echo, and the notice
  * on both surfaces.
@@ -302,8 +302,15 @@ const TOOLS = [
     cap: 1000,
     args: {},
     sent: () => services.searchProjects.mock.calls[0]?.[0].perPage,
-    filters: { includeAbstract: false, includeThemes: false, page: 1 },
-    trailer: 'include_abstract=false, include_themes=false, page=1',
+    filters: {
+      includeAbstract: false,
+      includeThemes: false,
+      includeResults: false,
+      includeLoans: false,
+      page: 1,
+    },
+    trailer:
+      'include_abstract=false, include_themes=false, include_results=false, include_loans=false, page=1',
     empty:
       'No project matches this search. Filters combine by AND and match exactly. Widen the date window, add statuses, or drop words from the query, which requires every word to appear.',
   },

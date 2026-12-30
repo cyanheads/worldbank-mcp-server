@@ -237,18 +237,32 @@ describe('worldbank_search_projects country resolution', () => {
     expect(text).toMatch(/Recovery:.*worldbank_list_countries/);
   });
 
-  it.each(['BRAZ', 'B', 'B-'])(
-    'rejects the malformed code %s before any request at all',
-    async (code) => {
-      serve([]);
-      const { error } = failure(
-        await runToolContract(worldbankSearchProjects, { countries: code }),
-      );
+  it('resolves names beside codes through the country index', async () => {
+    serve([]);
+    const result = await runToolContract(worldbankSearchProjects, { countries: 'BR,INDIA' });
+    expect(requests().projects[0]?.get('countrycode_exact')).toBe('BR^IN');
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('resolved as IND'),
+    });
+  });
 
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(error.data).toMatchObject({ reason: 'invalid_country_code', invalidCodes: [code] });
-    },
-  );
+  it('checks a possible name against the country index before rejecting it', async () => {
+    serve([]);
+    const { error } = failure(
+      await runToolContract(worldbankSearchProjects, { countries: 'BRAZ' }),
+    );
+    expect(requests().indicators).toHaveLength(1);
+    expect(requests().projects).toEqual([]);
+    expect(error.data).toMatchObject({ reason: 'invalid_country_code', invalidCodes: ['BRAZ'] });
+  });
+
+  it.each(['B', 'B-'])('rejects the malformed code %s before any request at all', async (code) => {
+    serve([]);
+    const { error } = failure(await runToolContract(worldbankSearchProjects, { countries: code }));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(error.data).toMatchObject({ reason: 'invalid_country_code', invalidCodes: [code] });
+  });
 
   it('reports a wire row’s objective and sub-sectors on both surfaces and takes a reported name back', async () => {
     // P514519's sectors as upstream stored them (2026-11-11): one name with a trailing space, no split.

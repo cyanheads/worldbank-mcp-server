@@ -10,15 +10,20 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { describe, expect, it, vi } from 'vitest';
+import { worldbankGetCommodityPrices } from '@/mcp-server/tools/definitions/worldbank-get-commodity-prices.tool.js';
 import { worldbankGetCountry } from '@/mcp-server/tools/definitions/worldbank-get-country.tool.js';
 import { worldbankGetData } from '@/mcp-server/tools/definitions/worldbank-get-data.tool.js';
+import { worldbankGetDocumentText } from '@/mcp-server/tools/definitions/worldbank-get-document-text.tool.js';
 import { worldbankGetIndicator } from '@/mcp-server/tools/definitions/worldbank-get-indicator.tool.js';
 import { worldbankGetPoverty } from '@/mcp-server/tools/definitions/worldbank-get-poverty.tool.js';
 import { worldbankGetProjectDocuments } from '@/mcp-server/tools/definitions/worldbank-get-project-documents.tool.js';
 import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 import { worldbankListSources } from '@/mcp-server/tools/definitions/worldbank-list-sources.tool.js';
 import { worldbankListTopics } from '@/mcp-server/tools/definitions/worldbank-list-topics.tool.js';
+import { worldbankSearchContractAwards } from '@/mcp-server/tools/definitions/worldbank-search-contract-awards.tool.js';
+import { worldbankSearchDocuments } from '@/mcp-server/tools/definitions/worldbank-search-documents.tool.js';
 import { worldbankSearchIndicators } from '@/mcp-server/tools/definitions/worldbank-search-indicators.tool.js';
+import { worldbankSearchProcurementNotices } from '@/mcp-server/tools/definitions/worldbank-search-procurement-notices.tool.js';
 import { worldbankSearchProjects } from '@/mcp-server/tools/definitions/worldbank-search-projects.tool.js';
 import { type ServedTool, servedProseBytes } from '../helpers/served-prose.js';
 
@@ -28,12 +33,12 @@ vi.mock('@/config/server-config.js', () => ({
 }));
 
 /**
- * Ceiling on the ten tools' server-authored prose, in UTF-8 bytes: the served
+ * Ceiling on the catalog's server-authored prose, in UTF-8 bytes: the served
  * figure when the ceiling was last set, rounded up to the next 1,000 B. Prose
  * added past that slack fails here; a wording pass that cuts the figure lowers
  * the ceiling to the new figure, rounded the same way.
  */
-const PROSE_CEILING_BYTES = 33_000;
+const PROSE_CEILING_BYTES = 42_000;
 
 const TOOLS = [
   worldbankListTopics,
@@ -46,6 +51,11 @@ const TOOLS = [
   worldbankGetPoverty,
   worldbankSearchProjects,
   worldbankGetProjectDocuments,
+  worldbankGetCommodityPrices,
+  worldbankGetDocumentText,
+  worldbankSearchDocuments,
+  worldbankSearchProcurementNotices,
+  worldbankSearchContractAwards,
 ];
 
 /** The `tools/list` result a 2026-07-28 client reads for `tools`. */
@@ -132,7 +142,7 @@ describe('served tools/list prose', () => {
     });
   });
 
-  it('keeps the ten tools under PROSE_CEILING_BYTES', async () => {
+  it('keeps the served catalog under PROSE_CEILING_BYTES', async () => {
     const served = await servedTools(TOOLS);
     expect(served.map((entry) => entry.name).sort()).toEqual(TOOLS.map((def) => def.name).sort());
 

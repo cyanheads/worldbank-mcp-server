@@ -20,8 +20,8 @@ import {
   initDocumentsService,
   MAX_DOCUMENTS_OFFSET,
   normalizeDocumentTypes,
-  normalizeProjectIds,
 } from '@/services/documents/documents-service.js';
+import { normalizeProjectIds } from '@/services/project-ids.js';
 import { answerAfter, held } from '../../helpers/held-fetch.js';
 
 let documentsBaseUrlOverride: string | undefined;
@@ -344,7 +344,7 @@ const CAPTURE_PAGE_6_PAST_END = {
 
 /** Live v3 capture excerpt: `docty_exact=Project Paper^Procurement Plan`. */
 const CAPTURE_TWO_TYPES = {
-  rows: 10,
+  rows: 2,
   os: 0,
   page: 1,
   total: 76,
@@ -418,7 +418,16 @@ describe('DocumentsService', () => {
     documentsBaseUrlOverride = undefined;
     fetchMock.mockReset();
     fetchMock.mockRejectedValue(new Error('unmocked fetch'));
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const { origin, pathname } = new URL(url instanceof Request ? url.url : url);
+      if (
+        !documentsBaseUrlOverride &&
+        origin === 'https://search.worldbank.org' &&
+        pathname === '/api/v2/wds'
+      )
+        return Promise.resolve(Response.json(CAPTURE_UNKNOWN_PROJECT));
+      return fetchMock(url, init);
+    });
   });
 
   afterEach(() => {
@@ -451,7 +460,9 @@ describe('DocumentsService', () => {
     expect(url.searchParams.get('docty_exact')).toBe('Project Paper');
     expect(url.searchParams.get('srt')).toBe('docdt');
     expect(url.searchParams.get('order')).toBe('desc');
-    expect(url.searchParams.get('fl')).toBe('id,projectid,docdt,docty,repnb,display_title,url');
+    expect(url.searchParams.get('fl')).toBe(
+      'id,projectid,docdt,docty,repnb,display_title,url,lang,pdfurl',
+    );
     expect(url.searchParams.get('rows')).toBe('20');
     expect(url.searchParams.get('os')).toBe('0');
 
@@ -462,6 +473,9 @@ describe('DocumentsService', () => {
       perPage: 20,
       documents: [
         {
+          id: '40111842',
+          language: null,
+          pdfUrl: CAPTURE_P146330_PROJECT_PAPERS.documents.D40111842.pdfurl,
           projectIds: ['P146330'],
           date: '2026-06-24',
           type: 'Project Paper',
@@ -470,6 +484,9 @@ describe('DocumentsService', () => {
           url: 'https://documents.worldbank.org/curated/en/099062426093036445',
         },
         {
+          id: '40025009',
+          language: null,
+          pdfUrl: CAPTURE_P146330_PROJECT_PAPERS.documents.D40025009.pdfurl,
           projectIds: ['P146330'],
           date: '2025-06-25',
           type: 'Project Paper',
@@ -478,6 +495,9 @@ describe('DocumentsService', () => {
           url: 'https://documents.worldbank.org/curated/en/099062525112030059',
         },
         {
+          id: '34457609',
+          language: null,
+          pdfUrl: CAPTURE_P146330_PROJECT_PAPERS.documents.D34457609.pdfurl,
           projectIds: ['P146330'],
           date: '2025-02-18',
           type: 'Project Paper',
@@ -486,6 +506,9 @@ describe('DocumentsService', () => {
           url: 'https://documents.worldbank.org/curated/en/099021825165528011',
         },
         {
+          id: '34431023',
+          language: null,
+          pdfUrl: CAPTURE_P146330_PROJECT_PAPERS.documents.D34431023.pdfurl,
           projectIds: ['P146330'],
           date: '2024-12-02',
           type: 'Project Paper',
@@ -494,6 +517,9 @@ describe('DocumentsService', () => {
           url: 'https://documents.worldbank.org/curated/en/099120224072031864',
         },
         {
+          id: '33871851',
+          language: null,
+          pdfUrl: CAPTURE_P146330_PROJECT_PAPERS.documents.D33871851.pdfurl,
           projectIds: ['P146330'],
           date: '2022-07-22',
           type: 'Project Paper',
@@ -520,6 +546,9 @@ describe('DocumentsService', () => {
     expect(result.total).toBe(12);
     expect(result.documents).toHaveLength(12);
     expect(result.documents[0]).toEqual({
+      id: '40140198',
+      language: null,
+      pdfUrl: CAPTURE_P181737.documents.D40140198.pdfurl,
       projectIds: ['P181737'],
       date: '2026-11-20',
       type: 'Implementation Status and Results Report',
@@ -532,6 +561,9 @@ describe('DocumentsService', () => {
     expect(result.documents[1]?.date).toBe('2026-04-15');
     // Omitted repnb reads as null
     expect(result.documents[2]).toEqual({
+      id: '40084791',
+      language: null,
+      pdfUrl: CAPTURE_P181737.documents.D40084791.pdfurl,
       projectIds: ['P181737'],
       date: '2026-02-05',
       type: 'Climate Co-Benefits Assessment',
@@ -545,6 +577,9 @@ describe('DocumentsService', () => {
     );
     // Multi-project comma-separated projectid split cleanly; extra abstracts/pdfurl/guid ignored
     expect(result.documents[5]).toEqual({
+      id: '40134695',
+      language: null,
+      pdfUrl: CAPTURE_P181737.documents.D40134695.pdfurl,
       projectIds: ['P508348', 'P181737'],
       date: '2025-12-18',
       type: 'Minutes',
@@ -557,6 +592,9 @@ describe('DocumentsService', () => {
       'Mexico - Credit Enhancement Platform for Sustainable and Resilient Transport Project : Summary of Financial Intermediaries Environmental and Social Management System (ESMS)',
     );
     expect(result.documents[11]).toEqual({
+      id: '40014501',
+      language: null,
+      pdfUrl: CAPTURE_P181737.documents.D40014501.pdfurl,
       projectIds: ['P181737'],
       date: '2025-05-19',
       type: 'Environmental and Social Review Summary',
@@ -627,7 +665,7 @@ describe('DocumentsService', () => {
         projectIds: ['p146330', ' P161885 ', 'P146330'],
         documentTypes: ['Project Paper', ' Procurement Plan ', 'Project Paper'],
         page: 1,
-        perPage: 10,
+        perPage: 2,
       },
       createMockContext(),
     );
@@ -649,7 +687,7 @@ describe('DocumentsService', () => {
         rows: 10,
         os: 0,
         page: 1,
-        total: 4,
+        total: 3,
         documents: {
           // Multi-project comma-separated projectid with duplicate + already-https URL
           D1: {
@@ -695,6 +733,9 @@ describe('DocumentsService', () => {
 
     expect(result.documents).toEqual([
       {
+        id: '1',
+        language: null,
+        pdfUrl: null,
         projectIds: ['P176570', 'P181317'],
         date: '2025-01-15',
         type: 'Project Appraisal Document',
@@ -703,6 +744,9 @@ describe('DocumentsService', () => {
         url: 'https://documents.worldbank.org/curated/en/12345/pad',
       },
       {
+        id: '2',
+        language: null,
+        pdfUrl: null,
         projectIds: [],
         date: '2021-06-01',
         type: 'Project Information Document',
@@ -711,6 +755,9 @@ describe('DocumentsService', () => {
         url: 'https://documents.worldbank.org/curated/en/67890/pid',
       },
       {
+        id: '3',
+        language: null,
+        pdfUrl: null,
         projectIds: [],
         date: '2020',
         type: null,
@@ -818,7 +865,9 @@ describe('DocumentsService', () => {
   });
 
   it('clamps rows at 1000, allows offset === 100,000, and rejects offset > 100,000 pre-request', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json(CAPTURE_UNKNOWN_PROJECT));
+    fetchMock.mockResolvedValueOnce(
+      Response.json({ rows: 1000, os: 100000, page: 101, total: 121, documents: { facets: {} } }),
+    );
     const service = new DocumentsService({} as never, createInMemoryStorage());
 
     // Exact boundary: (101 - 1) * 1000 === 100_000 (allowed)

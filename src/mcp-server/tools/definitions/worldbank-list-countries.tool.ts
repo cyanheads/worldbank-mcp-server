@@ -12,6 +12,7 @@ import { pagePastEndNotice } from '@/mcp-server/tools/page-past-end-notice.js';
 import { pageSizeReducedNotice } from '@/mcp-server/tools/page-size-reduced-notice.js';
 import { perPageInput, resolvePerPage } from '@/mcp-server/tools/per-page.js';
 import { MAX_COUNTRIES_PER_PAGE } from '@/services/response-budget.js';
+import { classificationNotes } from '@/services/worldbank/classification-history.js';
 import { CATALOG_FILTER_ID, SOURCE_ID_MESSAGE } from '@/services/worldbank/identifiers.js';
 import { getWorldBankApiService } from '@/services/worldbank/worldbank-service.js';
 
@@ -25,6 +26,13 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   inputAliases: { limit: 'per_page' },
   input: z.object({
+    fiscal_year: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Fiscal year ending in June. Use historical income, lending and fragile status with current region membership. Excludes aggregates and cannot accompany source_id.',
+      ),
     source_id: z
       .string()
       .regex(CATALOG_FILTER_ID, SOURCE_ID_MESSAGE)
@@ -36,13 +44,13 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
       .string()
       .optional()
       .describe(
-        'Region code, as region.id reports: EAS (East Asia & Pacific), ECS (Europe & Central Asia), LCN (Latin America & Caribbean), MEA (Middle East, North Africa, Afghanistan & Pakistan), NAC (North America), SAS (South Asia), or SSF (Sub-Saharan Africa). Other World Bank region and grouping codes (AFE, AFW, ARB, EUU, LDC, …) filter by membership.',
+        'Region or grouping code or full name, separated by semicolons. Examples include SSF (Sub-Saharan Africa), EAS, ECS, LCN, MEA (Middle East, North Africa, Afghanistan & Pakistan), NAC, SAS, AFE, AFW and LDC.',
       ),
     income_level: z
       .string()
       .optional()
       .describe(
-        'Income group code: LIC (Low), LMC (Lower middle), UMC (Upper middle), or HIC (High income).',
+        'Income codes or names separated by semicolons, e.g. low;LMC. LIC (Low), LMC (Lower middle), UMC (Upper middle), HIC (High), INX (Not classified), MIC (Middle income), LMY (Low & middle income).',
       ),
     lending_type: z
       .union([z.literal(''), z.enum(LENDING_TYPES).describe('A lending type code.')])
@@ -78,7 +86,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
               })
               .describe('A source entity.'),
             z
-              .object({
+              .strictObject({
                 id: z.string().describe('Three-character code (USA; SSF for an aggregate).'),
                 iso2: z.string().describe('ISO2 code.'),
                 name: z.string().describe('Country or aggregate name.'),
@@ -105,6 +113,36 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
                 isAggregate: z.boolean().describe('True for a regional or income-group aggregate.'),
               })
               .describe('A country or aggregate.'),
+            z
+              .object({
+                id: z.string().describe('Workbook economy code.'),
+                name: z.string().describe('Workbook economy name.'),
+                iso2: z.string().nullable().describe('Current ISO2 code if available.'),
+                region: z
+                  .object({
+                    id: z.string().describe('Region code.'),
+                    name: z.string().describe('Region name.'),
+                  })
+                  .nullable()
+                  .describe('Current region if available.'),
+                incomeLevel: z
+                  .object({
+                    id: z.string().describe('Income group code.'),
+                    name: z.string().describe('Published group.'),
+                  })
+                  .nullable()
+                  .describe('Historical income group, null if blank.'),
+                lendingType: z.string().nullable().describe('Historical lending type if known.'),
+                fragile: z.boolean().nullable().describe('Fragile status if reported.'),
+                capitalCity: z.string().nullable().describe('Current capital if available.'),
+                longitude: z
+                  .string()
+                  .nullable()
+                  .describe('Current capital longitude if available.'),
+                latitude: z.string().nullable().describe('Current capital latitude if available.'),
+                isAggregate: z.boolean().describe('False for workbook economies.'),
+              })
+              .describe('An economy in the fiscal-year workbook.'),
           ])
           .describe('A country or aggregate, or a source entity.'),
       )
@@ -117,6 +155,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
     appliedFilters: z
       .object({
         sourceId: z.string().optional().describe('source_id requested.'),
+        fiscalYear: z.number().optional().describe('Fiscal year of the classifications.'),
         region: z.string().optional().describe('region applied.'),
         incomeLevel: z.string().optional().describe('income_level applied.'),
         lendingType: z.string().optional().describe('lending_type applied.'),
@@ -157,6 +196,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
        */
       render: (filters) =>
         `**Applied Filters:** ${[
+          ...(filters.fiscalYear === undefined ? [] : [`fiscal_year=${filters.fiscalYear}`]),
           ...(filters.sourceId === undefined
             ? []
             : [`source_id=${escapeMarkdownInline(filters.sourceId)}`]),
@@ -181,6 +221,21 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
 
   errors: [
     {
+      reason: 'upstream_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      retryable: true,
+      thrownBy: 'service',
+      when: 'A classification catalog or workbook is unavailable.',
+      recovery: 'Retry later or request current metadata by code.',
+    },
+    {
+      reason: 'invalid_fiscal_year',
+      severity: 'notice',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The workbook has no records for the requested fiscal year.',
+      recovery: 'Select a fiscal year within the reported coverage.',
+    },
+    {
       reason: 'source_not_found',
       severity: 'notice',
       code: JsonRpcErrorCode.NotFound,
@@ -200,7 +255,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Classification filters are combined with source_id.',
       recovery:
-        'Remove region, income_level, lending_type and include_aggregates=true when selecting source_id.',
+        'Remove region, income_level, lending_type, fiscal_year and include_aggregates=true when selecting source_id.',
     },
     {
       reason: 'invalid_filter',
@@ -244,6 +299,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
     try {
       result = await getWorldBankApiService().listCountries(
         {
+          ...(input.fiscal_year !== undefined && { fiscalYear: input.fiscal_year }),
           ...(sourceId !== undefined && { sourceId }),
           ...(region !== undefined && { region }),
           ...(incomeLevel !== undefined && { incomeLevel }),
@@ -260,6 +316,7 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
         err instanceof McpError &&
         (err.data?.reason === 'source_not_found' ||
           err.data?.reason === 'source_not_queryable' ||
+          err.data?.reason === 'invalid_fiscal_year' ||
           err.data?.reason === 'unsupported_source_filter')
       )
         throw ctx.fail(err.data.reason, err.message, err.data);
@@ -274,9 +331,10 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
     }
     ctx.enrich({
       appliedFilters: {
+        ...(input.fiscal_year !== undefined && { fiscalYear: input.fiscal_year }),
         ...(sourceId !== undefined && { sourceId }),
-        ...(region !== undefined && { region }),
-        ...(incomeLevel !== undefined && { incomeLevel }),
+        ...(region !== undefined && { region: result.region ?? region }),
+        ...(incomeLevel !== undefined && { incomeLevel: result.incomeLevel ?? incomeLevel }),
         ...(lendingType !== undefined && { lendingType }),
         includeAggregates: input.include_aggregates,
         ...(filter !== undefined && { filter }),
@@ -288,6 +346,10 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
     ctx.enrich({ totalCount: result.total, currentPage: result.page, totalPages: result.pages });
 
     const notices: string[] = [];
+    if (input.fiscal_year !== undefined)
+      notices.push(
+        `FY${input.fiscal_year} covers workbook economies only. Region membership and geographic metadata are current. ${classificationNotes} For listing and filtering from FY2001, blank lending with a reported income category counts as Not classified (LNX).`,
+      );
     if (result.total === 0) {
       const filters = [
         ...(region === undefined ? [] : [`region=${region}`]),
@@ -309,7 +371,10 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
         // region, income_level, and lending_type return no aggregate whatever
         // include_aggregates says, so the flag is offered only without them.
         const classified =
-          region !== undefined || incomeLevel !== undefined || lendingType !== undefined;
+          region !== undefined ||
+          incomeLevel !== undefined ||
+          lendingType !== undefined ||
+          input.fiscal_year !== undefined;
         if (sourceId === undefined && !input.include_aggregates && !classified)
           sentences.push(
             'Aggregates are excluded under include_aggregates=false; set include_aggregates=true to match their names and codes too.',
@@ -351,9 +416,12 @@ export const worldbankListCountries = tool('worldbank_list_countries', {
       const tag = c.isAggregate ? ' [Aggregate]' : '';
       lines.push(`${escapeMarkdownInline(c.name)} (${escapeMarkdownInline(c.id)}${tag})`);
       lines.push(
-        `**ISO2:** ${escapeMarkdownInline(c.iso2 || 'N/A')} | **Region:** ${escapeMarkdownInline(c.region.name)} (${escapeMarkdownInline(c.region.id || 'N/A')}) | **Income:** ${escapeMarkdownInline(c.incomeLevel.name)} (${escapeMarkdownInline(c.incomeLevel.id || 'N/A')})`,
+        `**ISO2:** ${escapeMarkdownInline(c.iso2 ?? 'null')} | **Region:** ${c.region ? `${escapeMarkdownInline(c.region.name)} (${escapeMarkdownInline(c.region.id || 'N/A')})` : 'null'} | **Income:** ${c.incomeLevel ? `${escapeMarkdownInline(c.incomeLevel.name)} (${escapeMarkdownInline(c.incomeLevel.id || 'N/A')})` : 'null'}`,
       );
-      lines.push(`**Lending Type:** ${escapeMarkdownInline(c.lendingType || 'N/A')}`);
+      lines.push(
+        `**Lending Type:** ${escapeMarkdownInline(c.lendingType === null ? 'null' : c.lendingType || 'N/A')}`,
+      );
+      if ('fragile' in c) lines.push(`**Fragile:** ${c.fragile}`);
       if (c.capitalCity) lines.push(`**Capital:** ${escapeMarkdownInline(c.capitalCity)}`);
       if (c.longitude && c.latitude)
         lines.push(

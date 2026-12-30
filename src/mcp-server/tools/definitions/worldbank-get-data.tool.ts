@@ -828,7 +828,7 @@ export const worldbankGetData = tool('worldbank_get_data', {
       const others = FREQUENCIES.filter((f) => f !== frequency);
       const seriesNoun = result.indicators.length > 1 ? 'these series' : 'this series';
       notices.push(
-        `No ${frequency} observations returned for "${effectiveDateRange}" with frequency "${frequency}": ${seriesNoun} may not publish ${frequency} periods, or may have no data in that window. Try ${formatFrequencyAlternatives(others, effectiveDateRange)}, broaden date_range, or omit frequency.`,
+        `No observations returned for "${effectiveDateRange}" with frequency "${frequency}". Broaden date_range or replace it with mrnev=1 for each country's latest non-empty value. If ${seriesNoun} ${result.indicators.length > 1 ? 'use' : 'uses'} another frequency, try ${formatFrequencyAlternatives(others, effectiveDateRange)}, or omit frequency.`,
       );
     } else if (result.total === 0 && frequency && !effectiveDateRange) {
       const others = FREQUENCIES.filter((f) => f !== frequency).map((f) => `"${f}"`);

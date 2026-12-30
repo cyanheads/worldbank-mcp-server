@@ -22,6 +22,9 @@ export const MAX_COUNTRIES_PER_PAGE = 300;
 /** Most projects one worldbank_search_projects page holds, abstracts included. */
 export const MAX_PROJECTS_PER_PAGE = 1000;
 
+/** Finances One's requested page limit for contract awards. */
+export const MAX_CONTRACT_AWARDS_PER_PAGE = 1000;
+
 /** Most documents one worldbank_get_project_documents page holds. */
 export const MAX_PROJECT_DOCUMENTS_PER_PAGE = 1000;
 

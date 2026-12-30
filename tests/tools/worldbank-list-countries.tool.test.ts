@@ -7,6 +7,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { worldbankListCountries } from '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js';
 
 vi.mock('@/services/worldbank/worldbank-service.js', () => ({
   getWorldBankApiService: vi.fn(),
@@ -88,9 +89,6 @@ describe('worldbankListCountries', () => {
   });
 
   it('returns countries list', async () => {
-    const { worldbankListCountries } = await import(
-      '@/mcp-server/tools/definitions/worldbank-list-countries.tool.js'
-    );
     const ctx = createMockContext({ errors: worldbankListCountries.errors });
     const input = worldbankListCountries.input.parse({});
     const result = await worldbankListCountries.handler(input, ctx);

@@ -34,6 +34,9 @@ vi.mock('@/config/server-config.js', () => ({
 
 const sampleDocs: ProjectDocument[] = [
   {
+    id: null,
+    language: null,
+    pdfUrl: null,
     projectIds: ['P146330'],
     date: '2025-02-18',
     type: 'Project Paper',
@@ -42,6 +45,9 @@ const sampleDocs: ProjectDocument[] = [
     url: 'https://documents.worldbank.org/curated/en/099021825165528011/P14633011975030b3189831f4e37d0adbb0',
   },
   {
+    id: null,
+    language: null,
+    pdfUrl: null,
     projectIds: ['P146330', 'P166075'],
     date: '2024-12-02',
     type: 'Project Paper',
@@ -52,6 +58,9 @@ const sampleDocs: ProjectDocument[] = [
 ];
 
 const sparseDoc: ProjectDocument = {
+  id: null,
+  language: null,
+  pdfUrl: null,
   projectIds: [],
   date: null,
   type: null,
@@ -203,6 +212,9 @@ describe('worldbankGetProjectDocuments', () => {
 
   it('renders slugless v3 https:// document URLs cleanly on both surfaces', async () => {
     const v3Doc: ProjectDocument = {
+      id: '40111842',
+      language: null,
+      pdfUrl: null,
       projectIds: ['P146330'],
       date: '2026-06-24',
       type: 'Project Paper',
@@ -475,6 +487,9 @@ describe('worldbankGetProjectDocuments', () => {
     const formatted = worldbankGetProjectDocuments.format!({
       documents: [
         {
+          id: null,
+          language: null,
+          pdfUrl: null,
           projectIds: [raw],
           date: raw,
           type: raw,

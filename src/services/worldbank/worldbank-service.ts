@@ -36,6 +36,12 @@ import {
 import { plainProse } from '@/services/plain-prose.js';
 import { MAX_COUNTRIES_PER_PAGE, MAX_OBSERVATIONS_PER_PAGE } from '@/services/response-budget.js';
 import { awaitSharedLoad, sharedLoadContext } from '@/services/shared-load.js';
+import {
+  classificationFilter,
+  rejectedClassification,
+  validateHistoricalIncome,
+} from './classification-filters.js';
+import { classifications, historicalCountries } from './classification-history.js';
 import { compactCountryName, foldText, lookupCountryAlias } from './country-aliases.js';
 import {
   COUNTRY_CODE,
@@ -44,6 +50,7 @@ import {
   splitCountryCodes,
   splitIndicatorIds,
 } from './identifiers.js';
+import { indicatorSpelling } from './indicator-spelling.js';
 import {
   fullSpan,
   type LatestSelection,
@@ -65,6 +72,7 @@ import {
   singletonRecoveryPlan,
 } from './periods.js';
 import {
+  countryAxis,
   defaultSelection,
   layoutFromConcepts,
   newestVersionWithData,
@@ -73,6 +81,7 @@ import {
   type ScopedRow,
   type SourceLayout,
   sortRows,
+  timeAxis,
   valuesFromListing,
   valuesWithLabel,
 } from './source-scoped.js';
@@ -205,13 +214,13 @@ const MULTI_INDICATOR_LOOKUP_CONCURRENCY = 6;
 /** How many recent archive versions to name when multi-ID requires `dimension_value`. */
 const VERSION_SAMPLE_SIZE = 5;
 
-/** Lifetime of a cached mixed-form multi-indicator filtered series for consistent pagination. */
+/** Lifetime of a filtered series shared across page requests. */
 const FILTERED_SERIES_CACHE_TTL_MS = 60_000;
 
-/** Maximum mixed-form filtered series held simultaneously per service instance. */
+/** Maximum filtered series held simultaneously per service instance. */
 const FILTERED_SERIES_CACHE_MAX_ENTRIES = 8;
 
-/** Maximum combined retained bytes across all cached mixed-form filtered series. */
+/** Maximum combined retained bytes across all cached filtered series. */
 const FILTERED_SERIES_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 
 /** Conservative per-observation object overhead in bytes beside its retained UTF-16 strings. */
@@ -306,6 +315,31 @@ function optionalReadUnavailable(error: unknown, ctx: Context): boolean {
 /** True when `value` is a non-null, non-array object. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Observation counts can be decimal strings. Null and booleans must never become zero. */
+function observationCount(value: unknown): number {
+  const count = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+    throw invalidObservationPage();
+  }
+  return count;
+}
+
+function invalidObservationPage(): McpError {
+  return serviceUnavailable(
+    'World Bank API returned invalid pagination metadata or observation rows. Retry the request.',
+    { reason: 'upstream_inconsistent' },
+  );
+}
+
+function validObservationLabel(value: unknown): boolean {
+  return (
+    value == null ||
+    (isPlainRecord(value) &&
+      (value.id == null || typeof value.id === 'string') &&
+      (value.value == null || typeof value.value === 'string'))
+  );
 }
 
 /** True when `body` is a well-formed `[paging, items]` standard envelope tuple for `/v2/country`. */
@@ -802,9 +836,14 @@ const PHRASE_WORD_END = /^(?:e?s)?(?: |$)/;
  * found only inside longer words (4) — `co2` inside `CO2e` matches, but a series
  * whose name carries `CO2` itself is the likelier target.
  */
-function matchTier(indicator: Indicator, phrase: string, terms: readonly string[]): number {
-  const id = normalizeForMatch(indicator.id);
-  const name = normalizeForMatch(indicator.name);
+function matchTier(
+  indicator: Indicator,
+  phrase: string,
+  terms: readonly string[],
+  forRanking: (text: string) => string,
+): number {
+  const id = forRanking(normalizeForMatch(indicator.id));
+  const name = forRanking(normalizeForMatch(indicator.name));
   if (phrase === id || phrase === name) return 0;
   if (name.startsWith(phrase) && PHRASE_WORD_END.test(name.slice(phrase.length))) return 1;
   const idAndName = `${id} ${name}`;
@@ -835,9 +874,13 @@ const DESCRIPTION_ONLY_TIER = 5;
  * total`). Read on the raw name, since normalizing drops the comma: the archived
  * `Internet total monthly price` does not continue `internet` this way.
  */
-function continuesWithTotal(name: string, phrase: string): boolean {
+function continuesWithTotal(
+  name: string,
+  phrase: string,
+  forRanking: (text: string) => string,
+): boolean {
   for (let comma = name.indexOf(','); comma !== -1; comma = name.indexOf(',', comma + 1)) {
-    const head = normalizeForMatch(name.slice(0, comma));
+    const head = forRanking(normalizeForMatch(name.slice(0, comma)));
     if (
       (head === phrase || head === `${phrase}s` || head === `${phrase}es`) &&
       /^\s*total\b/i.test(name.slice(comma + 1))
@@ -863,12 +906,14 @@ function continuesWithTotal(name: string, phrase: string): boolean {
 function rankHits(
   hits: ReadonlyArray<{ indicator: Indicator; tier: number }>,
   phrase: string,
+  forRanking: (text: string) => string,
 ): Indicator[] {
   const ranked = hits
     .map((hit) => ({
       ...hit,
       source: sourceRank(hit.indicator),
-      headline: hit.tier === 1 && continuesWithTotal(hit.indicator.name, phrase) ? 0 : 1,
+      headline:
+        hit.tier === 1 && continuesWithTotal(hit.indicator.name, phrase, forRanking) ? 0 : 1,
     }))
     .sort((a, b) => a.tier - b.tier || a.source - b.source || a.headline - b.headline);
   const familyLead = new Map<string, number>();
@@ -901,20 +946,21 @@ function rankHits(
 function matchIndicators(indicators: readonly Indicator[], query: string): Indicator[] {
   const phrase = normalizeForMatch(query);
   const tokens = phrase.split(' ');
+  const { matches, forRanking } = indicatorSpelling(tokens);
 
   const hits: Array<{ indicator: Indicator; tier: number }> = [];
   for (const indicator of indicators) {
     const idAndName = foldText(`${indicator.id} ${indicator.name}`);
-    if (tokens.every((token) => idAndName.includes(token))) {
-      hits.push({ indicator, tier: matchTier(indicator, phrase, tokens) });
+    if (matches(idAndName)) {
+      hits.push({ indicator, tier: matchTier(indicator, phrase, tokens, forRanking) });
       continue;
     }
     const note = foldText(indicator.sourceNote);
-    if (tokens.every((token) => idAndName.includes(token) || note.includes(token))) {
+    if (matches(idAndName, note)) {
       hits.push({ indicator, tier: DESCRIPTION_ONLY_TIER });
     }
   }
-  return rankHits(hits, phrase);
+  return rankHits(hits, phrase, forRanking);
 }
 
 /** Pick the preferred common source across multiple indicators: WDI first, then live before archive, then lowest source ID. */
@@ -984,15 +1030,14 @@ function internIdValue<T extends { id?: string; value?: string }>(
 /** One queried indicator's canonical ID and display name. */
 type IndicatorRef = { id: string; name: string };
 
-/** Cached filtered result of a mixed-form multi-indicator `servePage` full re-read. */
+/** Bounded series with the requested period form, before pagination. */
 type FilteredSeriesCacheEntry = {
   matching: Observation[];
   periodForms: PeriodForm[];
-  lastUpdated?: string;
-  sourceId?: string;
+  lastUpdated: string | undefined;
+  sourceId: string | undefined;
   indicator: IndicatorRef;
   indicators: IndicatorRef[];
-  frequencyUnsupported: boolean;
   expiresAt: number;
   estimatedBytes: number;
 };
@@ -1519,12 +1564,7 @@ export class WorldBankApiService {
   /** In-flight reference fetches, shared so concurrent callers trigger one request per key. */
   private readonly referenceInFlight = new Map<string, Promise<unknown>>();
 
-  /**
-   * Bounded short-TTL LRU cache of filtered mixed-form multi-indicator series
-   * populated only by `servePage` full re-reads (`total <= DATA_PAGE_SIZE`), so
-   * walking subsequent pages stays consistent without duplicating or dropping rows
-   * when an intermediate upstream page happens to look homogeneous.
-   */
+  /** Avoid repeating bounded full reads during a page walk. Correctness never requires a hit. */
   private readonly filteredSeriesCache = new Map<string, FilteredSeriesCacheEntry>();
 
   constructor(_config: AppConfig, _storage: StorageService) {
@@ -2478,8 +2518,8 @@ export class WorldBankApiService {
 
     const [index, sourceCountries, timeTokens] = await Promise.all([
       this.loadCountryIndex(ctx),
-      this.sourceValues(sourceId, 'country', ctx),
-      this.sourceValues(sourceId, 'time', ctx),
+      this.sourceValues(sourceId, countryAxis(sourceId), ctx),
+      this.sourceValues(sourceId, timeAxis(sourceId), ctx),
     ]);
 
     // ── Countries: source IDs retain their canonical spelling, including opaque geography IDs ──
@@ -2575,9 +2615,9 @@ export class WorldBankApiService {
     let lastUpdated: string | undefined;
     const seriesSegment = resolvedIndicators.map((ind) => ind.id).join(';');
     if ((isAll || countryIds.length > 0) && periodTokens.length > 0) {
-      let path = `/sources/${encodeURIComponent(sourceId)}/country/${encodeURIComponent(isAll ? 'all' : countryIds.join(';'))}/series/${encodeURIComponent(seriesSegment)}`;
+      let path = `/sources/${encodeURIComponent(sourceId)}/${encodeURIComponent(countryAxis(sourceId))}/${encodeURIComponent(isAll ? 'all' : countryIds.join(';'))}/series/${encodeURIComponent(seriesSegment)}`;
       if (periodTokens.length < timeTokens.length) {
-        path += `/time/${encodeURIComponent(periodTokens.map((t) => t.id).join(';'))}`;
+        path += `/${timeAxis(sourceId)}/${encodeURIComponent(periodTokens.map((t) => t.id).join(';'))}`;
       }
       if (concept && pinned) {
         path += `/${encodeURIComponent(concept.toLowerCase())}/${encodeURIComponent(pinned.id)}`;
@@ -2590,7 +2630,7 @@ export class WorldBankApiService {
           return body.source?.data;
         },
       );
-      rows = raw.flatMap((item) => readRow(item, concept) ?? []);
+      rows = raw.flatMap((item) => readRow(item, layout) ?? []);
     }
 
     if (selection === 'resolve_version') {
@@ -2742,6 +2782,39 @@ export class WorldBankApiService {
 
   // ─── Countries ───────────────────────────────────────────────────────────
 
+  private classificationNames(
+    field: 'region' | 'incomeLevel',
+    ctx: Context,
+  ): Promise<[string, string][]> {
+    return this.cachedReference<[string, string][]>(field, ctx, async (shared) => {
+      const unavailable = (): never => {
+        throw serviceUnavailable(`Could not read the World Bank ${field} catalog. Retry shortly.`, {
+          reason: 'upstream_unavailable',
+          retryable: true,
+        });
+      };
+      const entries: [string, string][] = [];
+      let pages = 1;
+      for (let page = 1; page <= pages; page++) {
+        const url = this.buildUrl(`/${field}`, page === 1 ? {} : { page });
+        const result = await this.fetchWithRetry<
+          | WbEnvelope<{ code?: string; name?: string; id?: string; value?: string }>
+          | WbErrorEnvelope
+        >(url, shared);
+        if (isWbErrorEnvelope(result)) return unavailable();
+        const [paging, items] = result;
+        if (!items?.length) return unavailable();
+        if (page === 1) pages = standardPageCount(paging, items.length);
+        for (const item of items) {
+          const [label, code] = field === 'region' ? [item.name, item.code] : [item.value, item.id];
+          if (!label || !code) return unavailable();
+          entries.push([label, code]);
+        }
+      }
+      return entries;
+    });
+  }
+
   /**
    * One page of the country listing, at most {@link MAX_COUNTRIES_PER_PAGE}
    * entries, with pages counted at the size served on either path. `filter`
@@ -2751,6 +2824,7 @@ export class WorldBankApiService {
   async listCountries(
     opts: {
       sourceId?: string;
+      fiscalYear?: number;
       region?: string;
       incomeLevel?: string;
       /** A `/v2/lendingType` id: `IBD`, `IDB`, `IDX`, or `LNX`. */
@@ -2763,7 +2837,13 @@ export class WorldBankApiService {
     },
     ctx: Context,
   ): Promise<{
-    countries: Array<Country | { id: string; name: string; sourceId: string }>;
+    countries: Array<
+      | Country
+      | ReturnType<typeof historicalCountries>[number]
+      | { id: string; name: string; sourceId: string }
+    >;
+    region?: string;
+    incomeLevel?: string;
     total: number;
     page: number;
     pages: number;
@@ -2771,17 +2851,23 @@ export class WorldBankApiService {
     perPage: number;
   }> {
     ctx = withCallDeadline(ctx);
-    const { region, incomeLevel, lendingType, includeAggregates, filter, page } = opts;
+    const { fiscalYear, lendingType, includeAggregates, filter, page } = opts;
     const perPage = Math.min(opts.perPage, MAX_COUNTRIES_PER_PAGE);
     if (opts.sourceId !== undefined) {
-      if (region || incomeLevel || lendingType || includeAggregates)
+      if (
+        opts.region ||
+        opts.incomeLevel ||
+        lendingType ||
+        includeAggregates ||
+        fiscalYear !== undefined
+      )
         throw validationError(
-          'Source entity listings do not establish global region, income, lending or aggregate classifications. Remove region, income_level, lending_type and include_aggregates=true when source_id is set.',
+          'Source entity listings do not establish global classifications. Remove region, income_level, lending_type, fiscal_year and include_aggregates=true when source_id is set.',
           { reason: 'unsupported_source_filter', sourceId: opts.sourceId },
         );
       await this.selectedSource(opts.sourceId, ctx);
       const sourceId = opts.sourceId;
-      const listed = await this.sourceValues(sourceId, 'country', ctx);
+      const listed = await this.sourceValues(sourceId, countryAxis(sourceId), ctx);
       const entities =
         filter === undefined
           ? listed
@@ -2801,17 +2887,23 @@ export class WorldBankApiService {
       };
     }
 
-    const filterParams: Record<string, string | number | undefined> = {};
-    if (region) filterParams.region = region;
-    if (incomeLevel) filterParams.incomeLevel = incomeLevel;
-    if (lendingType) filterParams.lendingType = lendingType;
-
-    const invalidFilter: () => never = () => {
-      throw notFound(
-        'Invalid region or income_level code. Use worldbank_list_countries without filters to browse valid codes.',
-        { reason: 'invalid_filter', region, incomeLevel },
+    const [region, incomeLevel] = await Promise.all([
+      classificationFilter('region', opts.region, () => this.classificationNames('region', ctx)),
+      classificationFilter('incomeLevel', opts.incomeLevel, () =>
+        this.classificationNames('incomeLevel', ctx),
+      ),
+    ]);
+    const filters = { ...(region && { region }), ...(incomeLevel && { incomeLevel }) };
+    if (fiscalYear !== undefined) validateHistoricalIncome(incomeLevel);
+    const filterParams = fiscalYear === undefined ? { ...filters, lendingType } : { region };
+    const invalidFilter = () =>
+      rejectedClassification(
+        fiscalYear === undefined ? filters : region ? { region } : {},
+        async (field, value) => {
+          const url = this.buildUrl('/country', { [field]: value });
+          return isWbErrorEnvelope(await this.fetchWithRetry(url, ctx));
+        },
       );
-    };
 
     /**
      * The WB API has no server-side aggregate filter, so excluding aggregates
@@ -2825,26 +2917,33 @@ export class WorldBankApiService {
      * `filter` matches locally — `/country` ignores `searchterm` — so it takes
      * this path too.
      */
-    if (!includeAggregates || lendingType || filter !== undefined) {
-      const raw = await this.fetchAllPages<RawCountry>(
-        '/country',
-        filterParams,
-        ctx,
-        invalidFilter,
-      );
-      const unique = new Map(raw.map((country) => [country.id ?? '', country]));
-      const kept = [...unique.values()]
+    if (!includeAggregates || lendingType || filter !== undefined || fiscalYear !== undefined) {
+      const [read, years] = await Promise.all([
+        this.readAllPages<RawCountry>('/country', filterParams, ctx),
+        fiscalYear === undefined ? undefined : classifications(ctx),
+      ]);
+      if (isWbErrorEnvelope(read)) return invalidFilter();
+      const unique = new Map(read.items.map((country) => [country.id ?? '', country]));
+      const current = [...unique.values()]
         .map(normalizeCountry)
         .filter((c) => includeAggregates || !c.isAggregate);
+      const kept =
+        years && fiscalYear !== undefined
+          ? historicalCountries(years, fiscalYear, current, {
+              ...filters,
+              ...(lendingType && { lendingType }),
+            })
+          : current;
       const countries =
         filter === undefined
           ? kept
-          : matchingCountryEntries(kept, filter, (country) => ({
+          : matchingCountryEntries<(typeof kept)[number]>(kept, filter, (country) => ({
               id: country.id,
               name: country.name,
             }));
       const start = (page - 1) * perPage;
       return {
+        ...filters,
         countries: countries.slice(start, start + perPage),
         total: countries.length,
         page,
@@ -2857,10 +2956,11 @@ export class WorldBankApiService {
     ctx.log.debug('Listing countries', { url });
 
     const data = await this.fetchWithRetry<WbEnvelope<RawCountry> | WbErrorEnvelope>(url, ctx);
-    if (isWbErrorEnvelope(data)) invalidFilter();
+    if (isWbErrorEnvelope(data)) return invalidFilter();
 
     const [paging, items] = data as WbEnvelope<RawCountry>;
     return {
+      ...filters,
       countries: (items ?? []).map(normalizeCountry),
       total: paging.total,
       page: paging.page,
@@ -2975,9 +3075,9 @@ export class WorldBankApiService {
    * entries (exact compact name or static alias), and unresolved names fail
    * `country_not_found` with words-in-name candidates when any exist.
    */
-  private async resolveStandardCountryTokens(
+  async resolveStandardCountryTokens(
     codes: readonly string[],
-    indicatorId: string,
+    indicatorId: string | undefined,
     ctx: Context,
   ): Promise<{
     effectiveCodes: string[];
@@ -3043,7 +3143,7 @@ export class WorldBankApiService {
       throw notFound(formatCountryNotFoundMessage(unresolvedNames.join(';'), candidates), {
         reason: 'country_not_found',
         countryCodes: unresolvedNames.join(';'),
-        indicatorId,
+        ...(indicatorId !== undefined && { indicatorId }),
         ...(candidates.length > 0 && { candidates }),
       });
     }
@@ -3133,10 +3233,35 @@ export class WorldBankApiService {
     ctx.log.debug('Fetching upstream page', { url });
     const body = await this.fetchLookup<RawDataPoint>(url, ctx, fetchOpts);
     if (isWbErrorEnvelope(body)) return body;
+    if (!Array.isArray(body) || body.length !== 2 || !isPlainRecord(body[0])) {
+      throw invalidObservationPage();
+    }
     const [paging, items] = body;
+    const total = observationCount(paging.total);
+    const pages = observationCount(paging.pages);
+    if (
+      (items !== null && !Array.isArray(items)) ||
+      (paging.lastupdated != null && typeof paging.lastupdated !== 'string') ||
+      (total > 0 && (pages === 0 || (page <= pages && !items?.length))) ||
+      (items?.length ?? 0) > total
+    ) {
+      throw invalidObservationPage();
+    }
     const indicator = items?.[0]?.indicator;
     const observations = items ?? [];
     for (const raw of observations) {
+      if (
+        !isPlainRecord(raw) ||
+        typeof raw.date !== 'string' ||
+        !raw.date.trim() ||
+        (raw.value != null && !Number.isFinite(raw.value)) ||
+        (raw.countryiso3code != null && typeof raw.countryiso3code !== 'string') ||
+        (raw.obs_status != null && typeof raw.obs_status !== 'string') ||
+        !validObservationLabel(raw.country) ||
+        !validObservationLabel(raw.indicator)
+      ) {
+        throw invalidObservationPage();
+      }
       if (raw.country && countries) raw.country = internIdValue(raw.country, countries);
       if (raw.indicator && indicators) raw.indicator = internIdValue(raw.indicator, indicators);
       // Parsed rows belong to this read; compact them without allocating replacement rows.
@@ -3275,11 +3400,12 @@ export class WorldBankApiService {
     sourceId: string,
     ctx: Context,
   ): Promise<DimensionValue[] | undefined> {
+    const axis = countryAxis(sourceId);
     return this.fetchOptionalReference(
-      `source/${sourceId}/country`,
+      `source/${sourceId}/${axis}`,
       ctx,
       async (optCtx, attempt) => {
-        const path = `/sources/${encodeURIComponent(sourceId)}/country`;
+        const path = `/sources/${encodeURIComponent(sourceId)}/${encodeURIComponent(axis)}`;
         const firstUrl = this.buildUrl(path, { page: 1, per_page: BULK_PAGE_SIZE });
         const first = await this.fetchJson<unknown>(firstUrl, optCtx, attempt);
         if (!isPlainRecord(first) || isWbErrorEnvelope(first) || !Array.isArray(first.source)) {
@@ -3407,9 +3533,9 @@ export class WorldBankApiService {
     this.filteredSeriesCache.set(key, entry);
   }
 
-  /** Serve a requested page slice from a warm `filteredSeriesCache` entry with fresh copies. */
-  private async serveCachedFilteredPage(
-    cached: FilteredSeriesCacheEntry,
+  /** Slice the same filtered sequence on cold and warm reads, returning fresh copies. */
+  private async serveFilteredPage(
+    cached: Omit<FilteredSeriesCacheEntry, 'expiresAt' | 'estimatedBytes'>,
     codes: readonly string[],
     page: number,
     perPage: number,
@@ -3417,28 +3543,29 @@ export class WorldBankApiService {
     resolvedCountries: readonly ResolvedCountryName[],
     preloadedIndex?: CountryIndex,
   ): Promise<DataResult> {
-    const total = cached.frequencyUnsupported ? 0 : cached.matching.length;
-    const pages = cached.frequencyUnsupported ? 1 : Math.max(1, Math.ceil(total / perPage));
+    const total = cached.matching.length;
+    const pages = Math.max(1, Math.ceil(total / perPage));
     const start = (page - 1) * perPage;
-    const pageRows = cached.frequencyUnsupported
-      ? []
-      : cached.matching.slice(start, start + perPage);
+    const pageRows = cached.matching.slice(start, start + perPage);
     const index =
       preloadedIndex ?? (pageRows.length > 0 ? await this.loadCountryIndex(ctx) : undefined);
-    const data = index ? pageRows.map((raw) => normalizeDataPoint(raw, index, true)) : [];
+    const data = index
+      ? pageRows.map((raw) => normalizeDataPoint(raw, index, cached.indicators.length > 1))
+      : [];
     const indicator = { ...cached.indicator };
     const indicators = cached.indicators.map((ind) => ({ ...ind }));
-    const coverage = cached.frequencyUnsupported
-      ? {}
-      : await this.checkDataCoverage(
-          codes,
-          cached.matching,
-          undefined,
-          index,
-          cached.sourceId,
-          ctx,
-          indicators,
-        );
+    const coverage =
+      total === 0
+        ? {}
+        : await this.checkDataCoverage(
+            codes,
+            cached.matching,
+            undefined,
+            index,
+            cached.sourceId,
+            ctx,
+            indicators,
+          );
     return {
       data,
       indicator,
@@ -3458,16 +3585,9 @@ export class WorldBankApiService {
   }
 
   /**
-   * One upstream page of a call reading the whole series — no `date_range`,
-   * `mrv`, or `mrnev` — served with upstream's own paging. It is not checked:
-   * a page boundary cuts a country's periods, so the grid check would fire on
-   * honest pages, and the whole-series read it would need costs up to 27 MB for
-   * one 200-row page. With `frequency`, homogeneous pages stay at one request;
-   * a single-indicator mismatch means the form is not published; a multi-indicator
-   * mismatch filters single-page reads in place, re-reads and re-pages up to
-   * {@link DATA_PAGE_SIZE} rows for exact totals and per-indicator coverage (and
-   * caches the filtered rows briefly for consistent subsequent pages), or
-   * strictly filters the served page when `total` exceeds {@link DATA_PAGE_SIZE}.
+   * Page boundaries can hide other period forms. For explicit frequency, filter
+   * the complete series before slicing if it fits in one bounded read. Larger
+   * series retain upstream page numbers and totals, even on a page with no hits.
    */
   private async servePage(
     path: string,
@@ -3483,153 +3603,94 @@ export class WorldBankApiService {
   ): Promise<DataResult> {
     const { indicatorId, frequency, page, perPage } = opts;
     const isMulti = (resolvedIndicators?.length ?? 1) > 1;
-    let { items } = read;
-    let total = Number(read.paging.total ?? 0);
-    // An empty series is one page, not the 0 upstream counts.
-    let pages = Math.max(1, Number(read.paging.pages ?? 0));
-    let periodForms = formsOf(items.map(OBSERVATION_READER.period));
-    let frequencyUnsupported = false;
-    let lastUpdated = read.paging.lastupdated;
-    let sourceId = pagingSourceId(read.paging, resolvedSourceId);
-    let summaryRows: readonly Observation[] = items;
-    let coverageRows: readonly Observation[] = items;
-    let hasFullCoverage = page === 1 && pages <= 1 && total === items.length;
-    let cacheFilteredSeries = false;
-    let filteredMatching: Observation[] = [];
+    const total = Number(read.paging.total ?? 0);
+    const pages = Math.max(1, Number(read.paging.pages ?? 0));
+    const complete = page === 1 && pages === 1 && total === read.items.length;
+    const sourceId = pagingSourceId(read.paging, resolvedSourceId);
+    const lastUpdated = read.paging.lastupdated;
+    const matches = (raw: Observation) => periodForm(raw.date ?? '') === frequency;
 
-    if (frequency) {
-      let sample = items;
-      if (sample.length === 0 && total > 0 && page !== 1) {
-        const first = await this.readSeriesPage(
-          path,
-          date,
-          1,
-          perPage,
-          ctx,
-          undefined,
-          resolvedSourceId,
+    if (frequency && total > 0 && total <= DATA_PAGE_SIZE) {
+      const full = complete
+        ? read
+        : await this.readSeriesPage(
+            path,
+            date,
+            1,
+            DATA_PAGE_SIZE,
+            ctx,
+            new Map(),
+            resolvedSourceId,
+            new Map(),
+          );
+      if (isWbErrorEnvelope(full)) {
+        throw serviceUnavailable(
+          'World Bank returned an error response for the observation series.',
         );
-        if (!isWbErrorEnvelope(first)) sample = first.items;
       }
-      const matchesFrequency = (raw: Observation) => periodForm(raw.date ?? '') === frequency;
-      const markUnsupported = (formsSource?: readonly Observation[]) => {
-        if (formsSource) periodForms = formsOf(formsSource.map(OBSERVATION_READER.period));
-        items = [];
-        total = 0;
-        pages = 1;
-        frequencyUnsupported = true;
-      };
-      if (sample.some((raw) => !matchesFrequency(raw))) {
-        if (!isMulti) {
-          markUnsupported(sample);
-        } else if (hasFullCoverage) {
-          const matching = items.filter(matchesFrequency);
-          if (matching.length === 0) {
-            markUnsupported();
-          } else {
-            items = matching;
-            coverageRows = matching;
-            total = matching.length;
-            pages = 1;
-          }
-        } else if (total <= DATA_PAGE_SIZE) {
-          const full = await this.readSeries(path, date, DATA_PAGE_SIZE, ctx, resolvedSourceId);
-          if (isWbErrorEnvelope(full)) {
-            throw serviceUnavailable(
-              'World Bank returned an error response for the observation series.',
-            );
-          }
-          periodForms = formsOf(full.items.map(OBSERVATION_READER.period));
-          lastUpdated ||= full.paging.lastupdated;
-          sourceId ??= pagingSourceId(full.paging, resolvedSourceId);
-          summaryRows = full.items;
-          let matching = full.items.filter(matchesFrequency);
-          cacheFilteredSeries = true;
-          if (matching.length === 0) {
-            markUnsupported();
-            filteredMatching = [];
-          } else {
-            if (resolvedIndicators) {
-              matching = sortObservationsByIndicators(
+      if (
+        standardPageCount(full.paging, full.items.length) !== 1 ||
+        Number(full.paging.total) !== total ||
+        full.items.length !== total
+      ) {
+        throw serviceUnavailable(
+          'World Bank returned inconsistent observation totals. Retry the request.',
+          { reason: 'upstream_inconsistent' },
+        );
+      }
+      const matching = full.items.filter(matches);
+      const filtered = {
+        matching:
+          isMulti && resolvedIndicators
+            ? sortObservationsByIndicators(
                 matching,
                 resolvedIndicators.map((ind) => ind.id),
-              );
-            }
-            filteredMatching = matching;
-            coverageRows = matching;
-            hasFullCoverage = true;
-            total = matching.length;
-            pages = Math.max(1, Math.ceil(matching.length / perPage));
-            const start = (page - 1) * perPage;
-            items = matching.slice(start, start + perPage);
-          }
-        } else {
-          const sampleIndKeys = new Set(sample.map(observationIndicatorKey));
-          const coversAllRequested =
-            resolvedIndicators?.every((ind) => sampleIndKeys.has(ind.id.toLowerCase())) ?? false;
-          const noneMatch = sample.length > 0 && sample.every((raw) => !matchesFrequency(raw));
-          if (coversAllRequested && noneMatch) {
-            markUnsupported(sample);
-          } else {
-            items = items.filter(matchesFrequency);
-          }
-        }
+              )
+            : matching,
+        periodForms: formsOf(full.items.map(OBSERVATION_READER.period)),
+        ...buildIndicatorSummary(full.items, resolvedIndicators, full.indicator, indicatorId),
+        sourceId: pagingSourceId(full.paging, sourceId),
+        lastUpdated: full.paging.lastupdated || lastUpdated,
+      };
+      if (!complete) {
+        const key = filteredSeriesCacheKey(path, date, resolvedSourceId, frequency);
+        this.setFilteredSeries(key, {
+          ...filtered,
+          expiresAt: Date.now() + FILTERED_SERIES_CACHE_TTL_MS,
+          estimatedBytes: estimateFilteredSeriesBytes(key, filtered),
+        });
       }
+      return this.serveFilteredPage(
+        filtered,
+        codes,
+        page,
+        perPage,
+        ctx,
+        resolvedCountries,
+        preloadedIndex,
+      );
     }
 
-    if (isMulti && hasFullCoverage && resolvedIndicators && items.length > 0) {
+    let items = frequency ? read.items.filter(matches) : read.items;
+    const periodForms = formsOf(read.items.map(OBSERVATION_READER.period));
+    if (isMulti && complete && resolvedIndicators) {
       items = sortObservationsByIndicators(
         items,
         resolvedIndicators.map((ind) => ind.id),
       );
     }
-
     const index =
       preloadedIndex ?? (items.length > 0 ? await this.loadCountryIndex(ctx) : undefined);
     const data = index ? items.map((raw) => normalizeDataPoint(raw, index, isMulti)) : [];
-    const indicatorMeta = items.length > 0 ? read.indicator : undefined;
     const { indicator, indicators } = buildIndicatorSummary(
-      summaryRows,
+      read.items,
       resolvedIndicators,
-      indicatorMeta,
+      read.indicator,
       indicatorId,
     );
-
-    if (cacheFilteredSeries && frequency) {
-      const cacheKey = filteredSeriesCacheKey(path, date, resolvedSourceId, frequency);
-      const entryData = {
-        matching: filteredMatching,
-        periodForms: [...periodForms],
-        ...(lastUpdated && { lastUpdated }),
-        ...(sourceId !== undefined && { sourceId }),
-        indicator: { ...indicator },
-        indicators: indicators.map((ind) => ({ ...ind })),
-        frequencyUnsupported,
-      };
-      this.setFilteredSeries(cacheKey, {
-        ...entryData,
-        expiresAt: Date.now() + FILTERED_SERIES_CACHE_TTL_MS,
-        estimatedBytes: estimateFilteredSeriesBytes(cacheKey, entryData),
-      });
-    }
-
-    let coverage: Pick<
-      DataResult,
-      'missingCountries' | 'missingLatestCodes' | 'missingByIndicator' | 'unresolvedLatestCodes'
-    > = {};
-    if (!frequencyUnsupported) {
-      coverage = hasFullCoverage
-        ? await this.checkDataCoverage(
-            codes,
-            coverageRows,
-            undefined,
-            index,
-            sourceId,
-            ctx,
-            indicators,
-          )
-        : await this.missingCodesFromSource(codes, sourceId, index, ctx);
-    }
+    const coverage = complete
+      ? await this.checkDataCoverage(codes, items, undefined, index, sourceId, ctx, indicators)
+      : await this.missingCodesFromSource(codes, sourceId, index, ctx);
 
     return {
       data,
@@ -4186,12 +4247,12 @@ export class WorldBankApiService {
     });
 
     const paged = effectiveDateRange === undefined && !latest;
-    if (paged && isMulti && frequency !== undefined && dimensionValue === undefined) {
+    if (paged && frequency !== undefined && dimensionValue === undefined) {
       const cached = this.getFilteredSeries(
         filteredSeriesCacheKey(path, date, resolvedSourceId, frequency),
       );
       if (cached) {
-        return this.serveCachedFilteredPage(
+        return this.serveFilteredPage(
           cached,
           codes,
           page,

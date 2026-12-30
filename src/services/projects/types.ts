@@ -5,6 +5,20 @@
  * hands to the tool layer.
  * @module services/projects/types
  */
+import type { ProjectLoan } from '../finances/project-loans.js';
+
+interface RawObservation {
+  Comment?: string | null;
+  Date?: string | null;
+  Value?: string | null;
+}
+
+/** A published point, retaining numeric precision and qualitative values. */
+export interface Observation {
+  comment: string | null;
+  date: string | null;
+  value: string | null;
+}
 
 /**
  * One sub-sector a project lists under a major sector. Measured over all 57,987
@@ -112,10 +126,28 @@ export interface RawProject {
   curr_project_cost?: string | number | null;
   curr_total_commitment?: string | null;
   esrc_ovrl_risk_rate?: string | null;
+  financers?:
+    | {
+        fincrname?: string | null;
+        projectfinancialtype?: string | null;
+        fincr_usd_amt?: string | number | null;
+      }[]
+    | null;
   grantamt?: string | null;
+  icr_ratings?: { outratingind?: string | null; value?: string | null }[] | null;
   id?: string | null;
   ieg_ratings?: RawIegRating[] | null;
   impagency?: string | null;
+  indicators?:
+    | {
+        Name?: string | null;
+        Type?: string | null;
+        Subtype?: string | null;
+        Baseline?: RawObservation | null;
+        Current?: RawObservation | null;
+        Target?: RawObservation | null;
+      }[]
+    | null;
   isr_ratings?: RawIsrRating[] | null;
   loan_effective_date?: string | null;
   major_sectors?: RawMajorSector[] | null;
@@ -211,6 +243,7 @@ export interface ProjectSummary {
   boardApprovalDate: string | null;
   borrower: string | null;
   closingDate: string | null;
+  completionRating: { outcome: string[]; ratedOn: string | null } | null;
   /**
    * Two-character codes: the WDI ISO2 code for an economy — the four legacy
    * portfolio codes (`RY`, `ZR`, `GZ`, `TP`) translated back to it — or a World
@@ -227,6 +260,7 @@ export interface ProjectSummary {
   evaluation: ProjectEvaluation | null;
   /** `IBRD`, `IDA`, `Grants`, or `Other`; a project may carry more than one. */
   financialTypes: string[];
+  financiers: { name: string | null; type: string | null; amountUsd: number | null }[];
   /**
    * `grantamt` in USD: trust-fund grants and, on some operations, other
    * agencies' co-financing. Not the amount behind the `Grants` financing window.
@@ -239,6 +273,7 @@ export interface ProjectSummary {
   /** IDA commitment in USD, IDA grants included. */
   idaCommitment: number | null;
   implementingAgency: string | null;
+  loans: ProjectLoan[] | null;
   /** Major sector names, deduplicated, in the order upstream lists them. */
   majorSectors: string[];
   name: string;
@@ -250,6 +285,16 @@ export interface ProjectSummary {
   /** World Bank supervision ratings (ISR); null when neither IP nor PDO rating is published. */
   ratings: ProjectRatings | null;
   regionName: string;
+  results:
+    | {
+        name: string | null;
+        type: string | null;
+        subtype: string | null;
+        baseline: Observation;
+        current: Observation;
+        target: Observation;
+      }[]
+    | null;
   /** Sub-sectors in upstream order, each under its major sector; empty when none are published. */
   sectors: ProjectSector[];
   /** `Active`, `Closed`, `Dropped`, or `Pipeline`. */

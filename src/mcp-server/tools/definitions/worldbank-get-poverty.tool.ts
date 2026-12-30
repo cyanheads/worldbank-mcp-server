@@ -20,6 +20,7 @@ import {
 import { getPipService } from '@/services/pip/pip-service.js';
 import { MAX_ESTIMATES_PER_PAGE } from '@/services/response-budget.js';
 import { COUNTRY_LIST_CONTENT, splitCountryCodes } from '@/services/worldbank/identifiers.js';
+import { resolveCountryNames } from '@/services/worldbank/resolve-country-names.js';
 import { getWorldBankApiService } from '@/services/worldbank/worldbank-service.js';
 
 /**
@@ -50,7 +51,7 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
   description:
     'Query Poverty and Inequality Platform (PIP) economies and aggregates: headcount, gap, and severity at any poverty line, or the welfare threshold for a population share in an economy. Welfare is in PPP dollars per person per day. Unlike WDI series in worldbank_get_data, PIP computes estimates at custom lines. Read estimationType to distinguish surveys from gap-filled estimates, whose inequality fields are null.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  inputAliases: { limit: 'per_page' },
+  inputAliases: { limit: 'per_page', country: 'countries', country_codes: 'countries' },
   input: z.object({
     countries: z
       .union([
@@ -60,7 +61,7 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
             COUNTRY_LIST_CONTENT,
             'Provide at least one country code, or "all" for every economy.',
           )
-          .describe('One code, several separated by commas, semicolons, or pipes, or "all".'),
+          .describe('Economy names or codes separated by commas, semicolons or pipes, or "all".'),
         z
           .array(z.string())
           .min(1)
@@ -73,7 +74,7 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
             (codes) => splitCountryCodes(codes).length > 0,
             'Provide at least one country code, or "all" for every economy.',
           )
-          .describe('Codes; an element holding several separated codes is split too.'),
+          .describe('Names and codes. A delimited element is split too.'),
       ])
       .describe(
         'Economies by ISO3 (IND) or ISO2 (IN) code, model-estimate-only ones (AFG) included, or "all" for every economy. PIP aggregates: WLD; regions AFE, AFW, EAS, ECS, LCN, MEA, NAC, SAS, SSF; income HIC, LIC, LMIC (LMC), UMIC (UMC); fragility FCVY (fragile), FCVN (not fragile); lending IDX (IDA only), IDB or BLND (IDA blend), IBD or IBRD (IBRD only), REST. Income membership follows PIP\'s release for every year and can differ from worldbank_get_country. For IDA use IDX and IDB. FCS, SSA, EAP, MIC, and LMY are unsupported. Aggregates cannot combine with population_share, welfare_type, or reporting_level.',
@@ -419,7 +420,8 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
      * budget, never one each.
      */
     const call = withCallDeadline(ctx);
-    const codes = splitCountryCodes(input.countries);
+    const tokens = splitCountryCodes(input.countries);
+    const { codes, notices } = await resolveCountryNames(tokens, call, 'pip');
     const year = input.year?.trim() ? input.year.trim() : undefined;
     const welfareType = input.welfare_type || undefined;
     const reportingLevel = input.reporting_level || undefined;
@@ -512,7 +514,7 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
       const entity = lookups[index];
       const next = entity ? entity.id : code;
       const key = next.toUpperCase();
-      if (!firstCallerSpelling.has(key)) firstCallerSpelling.set(key, code);
+      if (!firstCallerSpelling.has(key)) firstCallerSpelling.set(key, tokens[index] ?? code);
       if (entity) resolvedFrom.set(key, code);
       return next;
     });
@@ -619,7 +621,6 @@ export const worldbankGetPoverty = tool('worldbank_get_poverty', {
     });
     ctx.enrich({ totalCount: result.total, currentPage: result.page, totalPages: result.pages });
 
-    const notices: string[] = [];
     if (result.total === 0) {
       notices.push(
         input.fill_gaps
